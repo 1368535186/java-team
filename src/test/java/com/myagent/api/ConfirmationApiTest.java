@@ -85,11 +85,12 @@ class ConfirmationApiTest {
                 .andExpect(jsonPath("$.status").value("WAITING_CONFIRM"))
                 .andExpect(jsonPath("$.availableActions").value(hasItems("CONFIRM", "REJECT_CONFIRM", "CANCEL")));
 
-        // 确认完成前，分派任务仍停在待执行。
+        // 确认完成前，需求和产品可以已经执行完，但不能进入后续实现。
         mockMvc.perform(get("/api/v1/requests/" + requestId + "/plan")
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.tasks[0].status").value("PENDING"));
+                .andExpect(jsonPath("$.tasks[0].role").value("REQUIREMENT"))
+                .andExpect(jsonPath("$.tasks[1].role").value("PRODUCT"));
     }
 
     /**

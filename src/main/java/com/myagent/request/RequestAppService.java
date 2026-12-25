@@ -15,6 +15,9 @@ import com.myagent.plan.PlanController;
 import com.myagent.plan.mapper.LeadPlanMapper;
 import com.myagent.plan.mapper.PlannedTaskMapper;
 import com.myagent.plan.po.LeadPlanPO;
+import com.myagent.memory.MemoryController;
+import com.myagent.memory.mapper.MemoryEntryMapper;
+import com.myagent.memory.po.MemoryEntryPO;
 import com.myagent.plan.po.PlannedTaskPO;
 import com.myagent.repository.mapper.RepositoryBindingMapper;
 import com.myagent.repository.po.RepositoryBindingPO;
@@ -63,6 +66,8 @@ public class RequestAppService {
     private final PlannedTaskMapper plannedTaskMapper;
     /** 确认门表访问。 */
     private final ConfirmationGateMapper confirmationGateMapper;
+    /** 正式记忆表访问。 */
+    private final MemoryEntryMapper memoryEntryMapper;
     /** 提交后的负责人规划。 */
     private final OrchestrationService orchestrationService;
 
@@ -77,6 +82,7 @@ public class RequestAppService {
      * @param leadPlanMapper            负责人计划表访问
      * @param plannedTaskMapper         分派任务表访问
      * @param confirmationGateMapper    确认门表访问
+     * @param memoryEntryMapper         正式记忆表访问
      * @param orchestrationService      负责人规划编排
      */
     public RequestAppService(
@@ -88,6 +94,7 @@ public class RequestAppService {
             LeadPlanMapper leadPlanMapper,
             PlannedTaskMapper plannedTaskMapper,
             ConfirmationGateMapper confirmationGateMapper,
+            MemoryEntryMapper memoryEntryMapper,
             OrchestrationService orchestrationService
     ) {
         // 保存研发请求表访问。
@@ -106,6 +113,8 @@ public class RequestAppService {
         this.plannedTaskMapper = plannedTaskMapper;
         // 保存确认门表访问。
         this.confirmationGateMapper = confirmationGateMapper;
+        // 保存正式记忆表访问。
+        this.memoryEntryMapper = memoryEntryMapper;
         // 保存编排服务，提交成功后交给负责人规划。
         this.orchestrationService = orchestrationService;
     }
@@ -491,8 +500,67 @@ public class RequestAppService {
                 edited ? AuditService.GATE_EDIT_CONFIRM : AuditService.GATE_CONFIRM,
                 Map.of("gateType", gate.getGateType(), "artifactType", artifact.getArtifactType())
         );
+        // 只有确认后的产物才能进入正式记忆。
+        rememberConfirmedArtifact(request, artifact);
         // 返回确认后的请求。
         return toResponse(request);
+    }
+
+    /**
+     * 列出当前工程师的正式记忆。
+     *
+     * @return 记忆列表
+     */
+    public List<MemoryController.MemoryResponse> memories() {
+        // 只返回当前登录工程师自己的正式记忆。
+        return memoryEntryMapper.selectList(
+                        Wrappers.lambdaQuery(MemoryEntryPO.class)
+                                .eq(MemoryEntryPO::getEngineerId, currentEngineerId())
+                                .orderByDesc(MemoryEntryPO::getCreatedAt)
+                )
+                .stream()
+                .map(this::toMemoryResponse)
+                .toList();
+    }
+
+    /**
+     * 把已确认产物写入正式记忆。草稿不会走到这里。
+     *
+     * @param request  研发请求
+     * @param artifact 已确认产物
+     */
+    private void rememberConfirmedArtifact(DevelopmentRequestPO request, ArtifactPO artifact) {
+        // 未确认产物不得写入正式记忆。
+        if (!"CONFIRMED".equals(artifact.getStatus())) {
+            return;
+        }
+        MemoryEntryPO memory = new MemoryEntryPO();
+        memory.setId(UUID.randomUUID());
+        memory.setEngineerId(request.getEngineerId());
+        memory.setRequestId(request.getId());
+        memory.setMemoryType("CONFIRMED_PRACTICE");
+        memory.setContent(artifact.getContentMd());
+        memory.setSourceArtifactId(artifact.getId());
+        memory.setCreatedAt(OffsetDateTime.now());
+        memoryEntryMapper.insert(memory);
+    }
+
+    /**
+     * 把记忆 PO 转成接口响应。
+     *
+     * @param memory 正式记忆
+     * @return 接口响应
+     */
+    private MemoryController.MemoryResponse toMemoryResponse(MemoryEntryPO memory) {
+        // 响应只包含查询需要的字段。
+        return new MemoryController.MemoryResponse(
+                memory.getId(),
+                memory.getRequestId(),
+                memory.getMemoryType(),
+                memory.getContent(),
+                memory.getSourceArtifactId(),
+                memory.getCreatedAt()
+        );
     }
 
     /**

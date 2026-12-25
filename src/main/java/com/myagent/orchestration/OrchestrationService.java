@@ -4,10 +4,15 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.myagent.agent.LeadDecision;
 import com.myagent.agent.LeadRuntime;
 import com.myagent.agent.PlannedTaskDraft;
+import com.myagent.agent.RoleResult;
+import com.myagent.agent.RoleRuntime;
 import com.myagent.artifact.mapper.ArtifactMapper;
 import com.myagent.artifact.po.ArtifactPO;
 import com.myagent.confirmation.mapper.ConfirmationGateMapper;
 import com.myagent.confirmation.po.ConfirmationGatePO;
+import com.myagent.event.ProgressEventService;
+import com.myagent.memory.mapper.MemoryEntryMapper;
+import com.myagent.memory.po.MemoryEntryPO;
 import com.myagent.orchestration.mapper.CollaborationRunMapper;
 import com.myagent.orchestration.po.CollaborationRunPO;
 import com.myagent.plan.mapper.LeadPlanMapper;
@@ -56,6 +61,12 @@ public class OrchestrationService {
     private final ConfirmationGateMapper confirmationGateMapper;
     /** 负责人运行时。 */
     private final LeadRuntime leadRuntime;
+    /** 需求和产品角色运行时。 */
+    private final RoleRuntime roleRuntime;
+    /** 进度事件服务。 */
+    private final ProgressEventService progressEventService;
+    /** 正式记忆表访问。 */
+    private final MemoryEntryMapper memoryEntryMapper;
 
     /**
      * 注入编排所需的 Mapper 和负责人运行时。
@@ -69,6 +80,9 @@ public class OrchestrationService {
      * @param collaborationRunMapper   角色执行表访问
      * @param confirmationGateMapper   确认门表访问
      * @param leadRuntime              负责人运行时
+     * @param roleRuntime              需求和产品角色运行时
+     * @param progressEventService     进度事件服务
+     * @param memoryEntryMapper        正式记忆表访问
      */
     public OrchestrationService(
             DevelopmentRequestMapper developmentRequestMapper,
@@ -79,7 +93,10 @@ public class OrchestrationService {
             ArtifactMapper artifactMapper,
             CollaborationRunMapper collaborationRunMapper,
             ConfirmationGateMapper confirmationGateMapper,
-            LeadRuntime leadRuntime
+            LeadRuntime leadRuntime,
+            RoleRuntime roleRuntime,
+            ProgressEventService progressEventService,
+            MemoryEntryMapper memoryEntryMapper
     ) {
         // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
@@ -99,6 +116,12 @@ public class OrchestrationService {
         this.confirmationGateMapper = confirmationGateMapper;
         // 保存负责人运行时。
         this.leadRuntime = leadRuntime;
+        // 保存角色运行时。
+        this.roleRuntime = roleRuntime;
+        // 保存进度事件服务。
+        this.progressEventService = progressEventService;
+        // 保存正式记忆表访问。
+        this.memoryEntryMapper = memoryEntryMapper;
     }
 
     /**
@@ -119,6 +142,7 @@ public class OrchestrationService {
         request.setStatus("PLANNING");
         request.setUpdatedAt(OffsetDateTime.now());
         developmentRequestMapper.updateById(request);
+        progressEventService.append(requestId, ProgressEventService.STATUS_CHANGED, "PLANNING");
 
         // 首次规划不带补充回答。
         planRequest(request, null, 1);
@@ -181,16 +205,20 @@ public class OrchestrationService {
             if (LeadDecision.DIRECT_ANSWER.equals(decision.mode())) {
                 // 直接回答：写产物、结束请求、释放锁。
                 completeDirectAnswer(latest, run, decision);
-            } else if (decision.confirmWhenNeeded()) {
-                // 负责人要求确认时，先写出待确认产物，再停住后续任务。
-                waitForConfirmation(latest, run, decision);
             } else {
-                // 任务计划只落当前分派的角色，未分派角色不启动。
+                // 任务计划只执行被分派的需求和产品角色。
                 latest.setPlanMode(LeadDecision.TASK_PLAN);
                 latest.setCurrentGate("NONE");
                 latest.setUpdatedAt(OffsetDateTime.now());
                 developmentRequestMapper.updateById(latest);
                 finishRun(run, "SUCCEEDED", decision.summary(), null);
+                executeAssignedAnalysisRoles(latest, repository);
+                // 负责人要求确认时，等产品方案写出后再停住后续任务。
+                DevelopmentRequestPO afterRoles = developmentRequestMapper.selectById(requestId);
+                if (afterRoles != null && !TERMINAL_STATUSES.contains(afterRoles.getStatus())
+                        && decision.confirmWhenNeeded()) {
+                    waitForConfirmation(afterRoles, run, decision);
+                }
             }
         } catch (Exception ex) {
             // 规划失败时把请求标为失败并释放锁，避免一直占着。
@@ -406,27 +434,12 @@ public class OrchestrationService {
      * @param decision 规划结果
      */
     private void waitForConfirmation(DevelopmentRequestPO request, CollaborationRunPO run, LeadDecision decision) {
-        // 先落下本次确认要用的中文产物。
-        ArtifactPO requirement = saveArtifact(
-                request,
-                run,
-                "REQUIREMENT_CLARIFICATION",
-                "CONFIRMED",
-                "需求澄清",
-                "筛选应按事项状态进行，验收时能按状态看到对应事项。"
-        );
-        ArtifactPO productPlan = saveArtifact(
-                request,
-                run,
-                "PRODUCT_PLAN",
-                "DRAFT",
-                "产品方案",
-                "列表页增加状态筛选，默认展示全部事项，选择状态后只显示对应事项。"
-        );
-        // 需求澄清在本切片先记为已确认，退回产品方案时要保留它。
-        requirement.setConfirmedAt(OffsetDateTime.now());
-        artifactMapper.updateById(requirement);
-        // 请求停在等待确认，后续任务保持 PENDING。
+        // 确认门指向角色已经写出的产品方案草稿。
+        ArtifactPO productPlan = latestArtifact(request.getId(), "PRODUCT_PLAN");
+        if (productPlan == null) {
+            throw new IllegalStateException("产品方案尚未写出，不能发起确认");
+        }
+        // 请求停在等待确认，后续实现任务保持 PENDING。
         request.setStatus("WAITING_CONFIRM");
         request.setPlanMode(LeadDecision.TASK_PLAN);
         request.setCurrentGate("CONFIRM");
@@ -442,7 +455,197 @@ public class OrchestrationService {
         gate.setStatus("PENDING");
         gate.setCreatedAt(OffsetDateTime.now());
         confirmationGateMapper.insert(gate);
-        finishRun(run, "SUCCEEDED", decision.summary(), null);
+        // 进入等待确认后推送进度。
+        progressEventService.append(request.getId(), ProgressEventService.STATUS_CHANGED, "WAITING_CONFIRM");
+        progressEventService.append(request.getId(), ProgressEventService.WAITING_CONFIRM, "产品方案需要工程师确认");
+    }
+
+    /**
+     * 按当前计划执行被分派的需求和产品角色。
+     *
+     * @param request    研发请求
+     * @param repository 目标仓库
+     */
+    private void executeAssignedAnalysisRoles(DevelopmentRequestPO request, RepositoryBindingPO repository) {
+        // 只取当前有效计划下的任务。
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, request.getId())
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        if (plan == null) {
+            return;
+        }
+        // 按排序依次执行，未分派角色不会出现在任务里。
+        List<PlannedTaskPO> tasks = plannedTaskMapper.selectList(
+                Wrappers.lambdaQuery(PlannedTaskPO.class)
+                        .eq(PlannedTaskPO::getPlanId, plan.getId())
+                        .orderByAsc(PlannedTaskPO::getSortNo)
+        );
+        for (PlannedTaskPO task : tasks) {
+            // 本工单只执行需求和产品角色。
+            if (!"REQUIREMENT".equals(task.getRole()) && !"PRODUCT".equals(task.getRole())) {
+                continue;
+            }
+            executeRoleTask(request, repository, task);
+        }
+    }
+
+    /**
+     * 执行一条角色任务并落产物。
+     *
+     * @param request    研发请求
+     * @param repository 目标仓库
+     * @param task       分派任务
+     */
+    private void executeRoleTask(DevelopmentRequestPO request, RepositoryBindingPO repository, PlannedTaskPO task) {
+        // 任务进入执行中。
+        task.setStatus("RUNNING");
+        task.setUpdatedAt(OffsetDateTime.now());
+        plannedTaskMapper.updateById(task);
+        // 记下本次角色执行。
+        CollaborationRunPO run = startRoleRun(request, task);
+        try {
+            // 角色执行前注入当前产物、已确认记忆和仓库文档摘要。
+            RoleResult result = roleRuntime.execute(
+                    request,
+                    repository,
+                    task,
+                    currentArtifactSummary(request.getId()),
+                    confirmedMemorySummary(request.getEngineerId()),
+                    knowledgeSummary(repository)
+            );
+            // 需求澄清直接确认；产品方案在需要确认时先保持草稿。
+            String artifactStatus = "PRODUCT_PLAN".equals(result.artifactType()) ? "DRAFT" : "CONFIRMED";
+            ArtifactPO artifact = saveArtifact(
+                    request,
+                    run,
+                    result.artifactType(),
+                    artifactStatus,
+                    result.title(),
+                    result.contentMd()
+            );
+            if ("CONFIRMED".equals(artifactStatus)) {
+                artifact.setConfirmedAt(OffsetDateTime.now());
+                artifactMapper.updateById(artifact);
+            }
+            // 任务执行成功。
+            task.setStatus("SUCCEEDED");
+            task.setUpdatedAt(OffsetDateTime.now());
+            plannedTaskMapper.updateById(task);
+            finishRun(run, "SUCCEEDED", result.title(), null);
+            // 角色结束后推送进度。
+            progressEventService.append(request.getId(), ProgressEventService.ROLE_FINISHED, task.getRole());
+        } catch (Exception ex) {
+            // 角色失败时把任务标失败，并交给上层结束请求。
+            task.setStatus("FAILED");
+            task.setUpdatedAt(OffsetDateTime.now());
+            plannedTaskMapper.updateById(task);
+            finishRun(run, "FAILED", null, ex.getMessage());
+            throw ex;
+        }
+    }
+
+    /**
+     * 创建角色执行记录。
+     *
+     * @param request 研发请求
+     * @param task    分派任务
+     * @return 执行记录
+     */
+    private CollaborationRunPO startRoleRun(DevelopmentRequestPO request, PlannedTaskPO task) {
+        // 组装角色执行记录。
+        CollaborationRunPO run = new CollaborationRunPO();
+        run.setId(UUID.randomUUID());
+        run.setRequestId(request.getId());
+        run.setTaskId(task.getId());
+        run.setRole(task.getRole());
+        run.setAttemptNo(1);
+        run.setStatus("RUNNING");
+        run.setAgentUserId(request.getEngineerId().toString());
+        run.setAgentSessionId(request.getId() + ":" + task.getRole() + ":1");
+        run.setInputSummary(task.getTitle());
+        run.setStartedAt(OffsetDateTime.now());
+        collaborationRunMapper.insert(run);
+        // 角色开始执行时推送进度。
+        progressEventService.append(request.getId(), ProgressEventService.ROLE_STARTED, task.getRole());
+        return run;
+    }
+
+    /**
+     * 汇总当前请求已有产物，供后续角色阅读。
+     *
+     * @param requestId 研发请求 ID
+     * @return 产物摘要
+     */
+    private String currentArtifactSummary(UUID requestId) {
+        // 按创建时间拼接已有产物正文。
+        StringBuilder summary = new StringBuilder();
+        for (ArtifactPO artifact : artifactMapper.selectList(
+                Wrappers.lambdaQuery(ArtifactPO.class)
+                        .eq(ArtifactPO::getRequestId, requestId)
+                        .orderByAsc(ArtifactPO::getCreatedAt)
+        )) {
+            summary.append(artifact.getArtifactType()).append("：").append(artifact.getContentMd()).append('\n');
+        }
+        return summary.toString();
+    }
+
+    /**
+     * 汇总当前工程师已确认记忆。
+     *
+     * @param engineerId 工程师 ID
+     * @return 记忆摘要
+     */
+    private String confirmedMemorySummary(UUID engineerId) {
+        // 只注入正式记忆，草稿不会出现在这里。
+        StringBuilder summary = new StringBuilder();
+        for (MemoryEntryPO memory : memoryEntryMapper.selectList(
+                Wrappers.lambdaQuery(MemoryEntryPO.class)
+                        .eq(MemoryEntryPO::getEngineerId, engineerId)
+                        .orderByDesc(MemoryEntryPO::getCreatedAt)
+                        .last("LIMIT 5")
+        )) {
+            summary.append(memory.getContent()).append('\n');
+        }
+        return summary.toString();
+    }
+
+    /**
+     * 读取仓库文档摘要。示例仓库目录不存在时返回空。
+     *
+     * @param repository 目标仓库
+     * @return 文档摘要
+     */
+    private String knowledgeSummary(RepositoryBindingPO repository) {
+        // 第一版先尝试读取仓库 README，读不到就交给角色在无文档情况下继续。
+        try {
+            java.nio.file.Path readme = java.nio.file.Path.of(repository.getLocalPath(), "README.md");
+            if (java.nio.file.Files.exists(readme)) {
+                return java.nio.file.Files.readString(readme);
+            }
+        } catch (Exception ignored) {
+            // 文档读取失败时不阻断角色执行。
+        }
+        return "";
+    }
+
+    /**
+     * 读取某类产物的最新一版。
+     *
+     * @param requestId    研发请求 ID
+     * @param artifactType 产物类型
+     * @return 最新产物，没有时为空
+     */
+    private ArtifactPO latestArtifact(UUID requestId, String artifactType) {
+        // 按版本号取最新产物。
+        return artifactMapper.selectOne(
+                Wrappers.lambdaQuery(ArtifactPO.class)
+                        .eq(ArtifactPO::getRequestId, requestId)
+                        .eq(ArtifactPO::getArtifactType, artifactType)
+                        .orderByDesc(ArtifactPO::getVersionNo)
+                        .last("LIMIT 1")
+        );
     }
 
     /**
@@ -476,6 +679,8 @@ public class OrchestrationService {
         artifact.setContentMd(contentMd);
         artifact.setCreatedAt(OffsetDateTime.now());
         artifactMapper.insert(artifact);
+        // 产物写出后推送进度。
+        progressEventService.append(request.getId(), ProgressEventService.ARTIFACT_CREATED, artifactType);
         return artifact;
     }
 
