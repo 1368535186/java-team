@@ -24,15 +24,16 @@ public class AuthController {
     @PostMapping("/login")
     public LoginResponse login(@Valid @RequestBody LoginRequest request) {
         return authService.login(request.username(), request.password())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "用户名或密码错误"));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "账号或密码错误"));
     }
 
     @PostMapping("/logout")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void logout(HttpServletRequest request) {
-        String header = request.getHeader("Authorization");
-        String token = header.substring("Bearer ".length()).trim();
-        authService.logout(token);
+        String token = BearerTokens.from(request);
+        if (token != null) {
+            authService.logout(token);
+        }
     }
 
     public record LoginRequest(@NotBlank String username, @NotBlank String password) {

@@ -36,7 +36,7 @@ public class SessionAuthFilter extends OncePerRequestFilter {
             filterChain.doFilter(request, response);
             return;
         }
-        String token = bearerToken(request);
+        String token = BearerTokens.from(request);
         if (token == null) {
             unauthorized(response);
             return;
@@ -55,18 +55,9 @@ public class SessionAuthFilter extends OncePerRequestFilter {
                 || HttpMethod.POST.matches(request.getMethod()) && "/api/v1/auth/login".equals(path);
     }
 
-    private String bearerToken(HttpServletRequest request) {
-        String header = request.getHeader("Authorization");
-        if (header == null || !header.startsWith("Bearer ")) {
-            return null;
-        }
-        String token = header.substring("Bearer ".length()).trim();
-        return token.isEmpty() ? null : token;
-    }
-
     private void unauthorized(HttpServletResponse response) throws IOException {
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-        response.setContentType("application/json");
-        response.getWriter().write("{\"error\":\"unauthorized\"}");
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write("{\"error\":\"未登录或会话已失效\"}");
     }
 }

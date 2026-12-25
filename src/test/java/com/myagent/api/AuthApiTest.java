@@ -50,7 +50,8 @@ class AuthApiTest {
     @Test
     void anonymousCannotAccessProtectedApi() throws Exception {
         mockMvc.perform(get("/api/v1/repositories"))
-                .andExpect(status().isUnauthorized());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("未登录或会话已失效"));
     }
 
     @Test
