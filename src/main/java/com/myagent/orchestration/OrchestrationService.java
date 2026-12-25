@@ -3,12 +3,17 @@ package com.myagent.orchestration;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.myagent.agent.LeadDecision;
 import com.myagent.agent.LeadRuntime;
+import com.myagent.agent.PlannedTaskDraft;
 import com.myagent.artifact.mapper.ArtifactMapper;
 import com.myagent.artifact.po.ArtifactPO;
+import com.myagent.confirmation.mapper.ConfirmationGateMapper;
+import com.myagent.confirmation.po.ConfirmationGatePO;
 import com.myagent.orchestration.mapper.CollaborationRunMapper;
 import com.myagent.orchestration.po.CollaborationRunPO;
 import com.myagent.plan.mapper.LeadPlanMapper;
+import com.myagent.plan.mapper.PlannedTaskMapper;
 import com.myagent.plan.po.LeadPlanPO;
+import com.myagent.plan.po.PlannedTaskPO;
 import com.myagent.repository.mapper.RepositoryBindingMapper;
 import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.mapper.ActiveRequestLockMapper;
@@ -20,6 +25,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -40,10 +46,14 @@ public class OrchestrationService {
     private final RepositoryBindingMapper repositoryBindingMapper;
     /** 负责人计划表访问。 */
     private final LeadPlanMapper leadPlanMapper;
+    /** 分派任务表访问。 */
+    private final PlannedTaskMapper plannedTaskMapper;
     /** 产物表访问。 */
     private final ArtifactMapper artifactMapper;
     /** 角色执行表访问。 */
     private final CollaborationRunMapper collaborationRunMapper;
+    /** 确认门表访问。 */
+    private final ConfirmationGateMapper confirmationGateMapper;
     /** 负责人运行时。 */
     private final LeadRuntime leadRuntime;
 
@@ -54,8 +64,10 @@ public class OrchestrationService {
      * @param activeRequestLockMapper  全局锁表访问
      * @param repositoryBindingMapper  仓库绑定表访问
      * @param leadPlanMapper           负责人计划表访问
+     * @param plannedTaskMapper        分派任务表访问
      * @param artifactMapper           产物表访问
      * @param collaborationRunMapper   角色执行表访问
+     * @param confirmationGateMapper   确认门表访问
      * @param leadRuntime              负责人运行时
      */
     public OrchestrationService(
@@ -63,8 +75,10 @@ public class OrchestrationService {
             ActiveRequestLockMapper activeRequestLockMapper,
             RepositoryBindingMapper repositoryBindingMapper,
             LeadPlanMapper leadPlanMapper,
+            PlannedTaskMapper plannedTaskMapper,
             ArtifactMapper artifactMapper,
             CollaborationRunMapper collaborationRunMapper,
+            ConfirmationGateMapper confirmationGateMapper,
             LeadRuntime leadRuntime
     ) {
         // 保存研发请求表访问。
@@ -75,10 +89,14 @@ public class OrchestrationService {
         this.repositoryBindingMapper = repositoryBindingMapper;
         // 保存负责人计划表访问。
         this.leadPlanMapper = leadPlanMapper;
+        // 保存分派任务表访问。
+        this.plannedTaskMapper = plannedTaskMapper;
         // 保存产物表访问。
         this.artifactMapper = artifactMapper;
         // 保存角色执行表访问。
         this.collaborationRunMapper = collaborationRunMapper;
+        // 保存确认门表访问。
+        this.confirmationGateMapper = confirmationGateMapper;
         // 保存负责人运行时。
         this.leadRuntime = leadRuntime;
     }
@@ -102,27 +120,71 @@ public class OrchestrationService {
         request.setUpdatedAt(OffsetDateTime.now());
         developmentRequestMapper.updateById(request);
 
+        // 首次规划不带补充回答。
+        planRequest(request, null, 1);
+    }
+
+    /**
+     * 工程师补充回答后，负责人重新规划。
+     *
+     * @param requestId 研发请求 ID
+     */
+    @Async
+    @Transactional
+    public void replan(UUID requestId) {
+        // 重新读出请求，避免使用回答时的过期状态。
+        DevelopmentRequestPO request = developmentRequestMapper.selectById(requestId);
+        // 请求不存在或已结束时不再规划。
+        if (request == null || TERMINAL_STATUSES.contains(request.getStatus())) {
+            return;
+        }
+        // 进入负责人规划阶段。
+        request.setStatus("PLANNING");
+        request.setCurrentGate("NONE");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 重规划带上最近一次补充回答，并递增负责人执行序号。
+        planRequest(request, latestEngineerReply(requestId), nextLeadAttempt(requestId));
+    }
+
+    /**
+     * 执行一次负责人规划，并按结果落计划、追问或直接回答。
+     *
+     * @param request       研发请求
+     * @param engineerReply 工程师补充回答
+     * @param attemptNo     负责人本次执行序号
+     */
+    private void planRequest(DevelopmentRequestPO request, String engineerReply, int attemptNo) {
+        UUID requestId = request.getId();
         // 读取目标仓库，作为负责人输入。
         RepositoryBindingPO repository = repositoryBindingMapper.selectById(request.getRepositoryId());
         // 记下负责人本次执行。
-        CollaborationRunPO run = startLeadRun(request);
+        CollaborationRunPO run = startLeadRun(request, attemptNo);
         try {
-            // 让负责人判断直接回答还是任务计划。
-            LeadDecision decision = leadRuntime.decide(request, repository);
+            // 让负责人判断直接回答、追问还是任务计划。
+            LeadDecision decision = leadRuntime.decide(request, repository, engineerReply, attemptNo);
             // 规划期间如果工程师已取消，就停止后续写入。
             DevelopmentRequestPO latest = developmentRequestMapper.selectById(requestId);
             if (latest == null || TERMINAL_STATUSES.contains(latest.getStatus())) {
                 finishRun(run, "SKIPPED", "请求已结束，停止规划", null);
                 return;
             }
+            if (LeadDecision.ASK_ENGINEER.equals(decision.mode())) {
+                // 追问时先不落任务计划，请求停在等待补充。
+                waitForEngineerReply(latest, run, decision);
+                return;
+            }
+            // 新计划生效前，把旧的有效计划标为已被替代。
+            int versionNo = supersedeActivePlan(requestId);
             // 把本版计划写成当前有效计划。
-            savePlan(latest, decision);
+            savePlan(latest, decision, versionNo);
             if (LeadDecision.DIRECT_ANSWER.equals(decision.mode())) {
                 // 直接回答：写产物、结束请求、释放锁。
                 completeDirectAnswer(latest, run, decision);
             } else {
-                // 任务计划本工单只落计划，请求停在规划完成、等待后续执行。
+                // 任务计划只落当前分派的角色，未分派角色不启动。
                 latest.setPlanMode(LeadDecision.TASK_PLAN);
+                latest.setCurrentGate("NONE");
                 latest.setUpdatedAt(OffsetDateTime.now());
                 developmentRequestMapper.updateById(latest);
                 finishRun(run, "SUCCEEDED", decision.summary(), null);
@@ -136,19 +198,20 @@ public class OrchestrationService {
     /**
      * 创建负责人执行记录。
      *
-     * @param request 研发请求
+     * @param request   研发请求
+     * @param attemptNo 负责人本次执行序号
      * @return 执行记录
      */
-    private CollaborationRunPO startLeadRun(DevelopmentRequestPO request) {
+    private CollaborationRunPO startLeadRun(DevelopmentRequestPO request, int attemptNo) {
         // 组装负责人执行记录。
         CollaborationRunPO run = new CollaborationRunPO();
         run.setId(UUID.randomUUID());
         run.setRequestId(request.getId());
         run.setRole("LEAD");
-        run.setAttemptNo(1);
+        run.setAttemptNo(attemptNo);
         run.setStatus("RUNNING");
         run.setAgentUserId(request.getEngineerId().toString());
-        run.setAgentSessionId(request.getId() + ":LEAD:1");
+        run.setAgentSessionId(request.getId() + ":LEAD:" + attemptNo);
         run.setInputSummary(request.getTitle());
         run.setStartedAt(OffsetDateTime.now());
         collaborationRunMapper.insert(run);
@@ -156,24 +219,102 @@ public class OrchestrationService {
     }
 
     /**
+     * 计算负责人下一次执行序号。
+     *
+     * @param requestId 研发请求 ID
+     * @return 下一次执行序号
+     */
+    private int nextLeadAttempt(UUID requestId) {
+        // 查出该请求已有的负责人执行次数。
+        Long count = collaborationRunMapper.selectCount(
+                Wrappers.lambdaQuery(CollaborationRunPO.class)
+                        .eq(CollaborationRunPO::getRequestId, requestId)
+                        .eq(CollaborationRunPO::getRole, "LEAD")
+        );
+        // 下一次从已有次数加一。
+        return count.intValue() + 1;
+    }
+
+    /**
+     * 读取最近一次已确认的工程师补充回答。
+     *
+     * @param requestId 研发请求 ID
+     * @return 补充回答，没有时为空
+     */
+    private String latestEngineerReply(UUID requestId) {
+        // 查出最近一次已处理的补充提问。
+        ConfirmationGatePO gate = confirmationGateMapper.selectOne(
+                Wrappers.lambdaQuery(ConfirmationGatePO.class)
+                        .eq(ConfirmationGatePO::getRequestId, requestId)
+                        .eq(ConfirmationGatePO::getGateType, "ENGINEER_REPLY")
+                        .eq(ConfirmationGatePO::getStatus, "CONFIRMED")
+                        .orderByDesc(ConfirmationGatePO::getDecidedAt)
+                        .last("LIMIT 1")
+        );
+        // 没有补充回答时返回空。
+        return gate == null ? null : gate.getComment();
+    }
+
+    /**
+     * 把当前有效计划标为已被替代，并返回下一版版本号。
+     *
+     * @param requestId 研发请求 ID
+     * @return 下一版计划版本号
+     */
+    private int supersedeActivePlan(UUID requestId) {
+        // 查出当前有效计划。
+        LeadPlanPO active = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, requestId)
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        // 没有旧计划时，新计划从第 1 版开始。
+        if (active == null) {
+            return 1;
+        }
+        // 旧计划保留，只改状态，不覆盖内容。
+        active.setStatus("SUPERSEDED");
+        leadPlanMapper.updateById(active);
+        // 新计划使用下一版本号。
+        return active.getVersionNo() + 1;
+    }
+
+    /**
      * 保存当前有效的负责人计划。
      *
-     * @param request  研发请求
-     * @param decision 规划结果
+     * @param request   研发请求
+     * @param decision  规划结果
+     * @param versionNo 计划版本号
      */
-    private void savePlan(DevelopmentRequestPO request, LeadDecision decision) {
-        // 直接回答不改代码；任务计划是否改代码留给后续工单细化。
+    private void savePlan(DevelopmentRequestPO request, LeadDecision decision, int versionNo) {
+        // 直接回答不改代码；任务计划按负责人判断是否改代码。
         LeadPlanPO plan = new LeadPlanPO();
         plan.setId(UUID.randomUUID());
         plan.setRequestId(request.getId());
-        plan.setVersionNo(1);
+        plan.setVersionNo(versionNo);
         plan.setMode(decision.mode());
         plan.setSummary(decision.summary() == null || decision.summary().isBlank() ? "负责人已完成规划" : decision.summary());
-        plan.setNeedsCodeChange(!LeadDecision.DIRECT_ANSWER.equals(decision.mode()));
+        plan.setNeedsCodeChange(decision.needsCodeChange());
         plan.setConfirmWhenNeeded(false);
         plan.setStatus("ACTIVE");
         plan.setCreatedAt(OffsetDateTime.now());
         leadPlanMapper.insert(plan);
+        // 只写入本次分派的任务，未出现的角色不会开工。
+        int sortNo = 1;
+        for (PlannedTaskDraft draft : decision.tasks()) {
+            PlannedTaskPO task = new PlannedTaskPO();
+            task.setId(UUID.randomUUID());
+            task.setRequestId(request.getId());
+            task.setPlanId(plan.getId());
+            task.setRole(draft.role());
+            task.setTitle(draft.title());
+            task.setInstruction(draft.instruction());
+            task.setStatus("PENDING");
+            task.setSortNo(sortNo++);
+            task.setCreatedAt(OffsetDateTime.now());
+            task.setUpdatedAt(OffsetDateTime.now());
+            plannedTaskMapper.insert(task);
+        }
     }
 
     /**
@@ -215,6 +356,43 @@ public class OrchestrationService {
         // 释放全局锁，工程师才能提交下一条。
         releaseLock(request.getId());
         finishRun(run, "SUCCEEDED", answer, null);
+    }
+
+    /**
+     * 信息不足时把请求停在等待补充。
+     *
+     * @param request  研发请求
+     * @param run      负责人执行记录
+     * @param decision 规划结果
+     */
+    private void waitForEngineerReply(DevelopmentRequestPO request, CollaborationRunPO run, LeadDecision decision) {
+        // 请求停在等待工程师补充，确认门记为 ENGINEER_REPLY。
+        request.setStatus("WAITING_ENGINEER_REPLY");
+        request.setCurrentGate("ENGINEER_REPLY");
+        request.setPlanMode(LeadDecision.TASK_PLAN);
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 追问时先落一版空任务计划，重规划时再替代它。
+        int versionNo = supersedeActivePlan(request.getId());
+        savePlan(request, LeadDecision.taskPlan(
+                decision.question() == null || decision.question().isBlank()
+                        ? "信息不足，需要工程师补充"
+                        : decision.question(),
+                List.of(),
+                false
+        ), versionNo);
+        // 写入待补充确认门，工程师回答后才能继续。
+        ConfirmationGatePO gate = new ConfirmationGatePO();
+        gate.setId(UUID.randomUUID());
+        gate.setRequestId(request.getId());
+        gate.setGateType("ENGINEER_REPLY");
+        gate.setReason(decision.question() == null || decision.question().isBlank()
+                ? "信息不足，需要工程师补充"
+                : decision.question());
+        gate.setStatus("PENDING");
+        gate.setCreatedAt(OffsetDateTime.now());
+        confirmationGateMapper.insert(gate);
+        finishRun(run, "SUCCEEDED", decision.question(), null);
     }
 
     /**

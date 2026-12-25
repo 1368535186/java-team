@@ -12,6 +12,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 用 AgentScope Harness 实现的负责人。默认只读，不改仓库。
@@ -24,10 +26,12 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
     private static final String SYS_PROMPT = """
             你是研发小队的负责人。先阅读研发请求和仓库概况，再决定怎么处理。
             如果只需解释、分析或给建议，不必改仓库，就直接回答。
-            如果需要澄清、出方案、改代码或测试，就给出任务计划，但这一步先不要分派执行。
+            如果信息不足，就向研发工程师追问。
+            如果需要澄清、出方案、改代码或测试，就只分派本次真正需要的角色。
             必须只输出一段 JSON，不要 Markdown 代码块，字段如下：
-            {"mode":"DIRECT_ANSWER或TASK_PLAN","summary":"计划说明","answerMd":"直接回答的中文Markdown，任务计划时为空字符串"}
-            直接回答和计划说明都必须使用中文。
+            {"mode":"DIRECT_ANSWER或TASK_PLAN或ASK_ENGINEER","summary":"计划说明","answerMd":"直接回答正文","question":"追问内容","needsCodeChange":false,"tasks":[{"role":"BACKEND","title":"任务标题","instruction":"分派说明"}]}
+            角色只能是 REQUIREMENT、PRODUCT、BACKEND、FRONTEND、TEST。
+            直接回答、计划说明、追问和任务说明都必须使用中文。
             """;
 
     /** JSON 解析器。 */
@@ -64,30 +68,39 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
     /**
      * 调用负责人模型，解析规划 JSON。
      *
-     * @param request    研发请求
-     * @param repository 目标仓库
+     * @param request       研发请求
+     * @param repository    目标仓库
+     * @param engineerReply 工程师补充回答
+     * @param attemptNo     负责人本次执行序号
      * @return 规划结果
      */
     @Override
-    public LeadDecision decide(DevelopmentRequestPO request, RepositoryBindingPO repository) {
-        // 组装给负责人的输入。
+    public LeadDecision decide(
+            DevelopmentRequestPO request,
+            RepositoryBindingPO repository,
+            String engineerReply,
+            int attemptNo
+    ) {
+        // 组装给负责人的输入，重规划时带上工程师补充。
         String prompt = """
                 研发请求标题：%s
                 研发请求原文：%s
                 目标仓库：%s
                 仓库路径：%s
                 默认分支：%s
+                工程师补充回答：%s
                 """.formatted(
                 request.getTitle(),
                 request.getRawRequest(),
                 repository.getName(),
                 repository.getLocalPath(),
-                repository.getDefaultBranch()
+                repository.getDefaultBranch(),
+                engineerReply == null || engineerReply.isBlank() ? "无" : engineerReply
         );
-        // 每个请求使用独立会话，避免串话。
+        // 每次规划使用独立会话，避免串话。
         RuntimeContext ctx = RuntimeContext.builder()
                 .userId(request.getEngineerId().toString())
-                .sessionId(request.getId() + ":LEAD:1")
+                .sessionId(request.getId() + ":LEAD:" + attemptNo)
                 .build();
         // 同步等待负责人给出规划结果。
         Msg response = leadAgent.call(prompt, ctx).block();
@@ -120,14 +133,49 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
             String summary = node.path("summary").asText();
             // 读取直接回答正文。
             String answerMd = node.path("answerMd").asText();
-            if (!LeadDecision.DIRECT_ANSWER.equals(mode) && !LeadDecision.TASK_PLAN.equals(mode)) {
-                throw new IllegalStateException("负责人返回了未知计划模式");
+            // 读取追问内容。
+            String question = node.path("question").asText();
+            // 读取是否改代码。
+            boolean needsCodeChange = node.path("needsCodeChange").asBoolean(false);
+            // 读取分派任务。
+            List<PlannedTaskDraft> tasks = parseTasks(node.path("tasks"));
+            if (LeadDecision.DIRECT_ANSWER.equals(mode)) {
+                return LeadDecision.directAnswer(summary, answerMd);
             }
-            return new LeadDecision(mode, summary, answerMd);
+            if (LeadDecision.ASK_ENGINEER.equals(mode)) {
+                return LeadDecision.askEngineer(question);
+            }
+            if (LeadDecision.TASK_PLAN.equals(mode)) {
+                return LeadDecision.taskPlan(summary, tasks, needsCodeChange);
+            }
+            throw new IllegalStateException("负责人返回了未知计划模式");
         } catch (IllegalStateException ex) {
             throw ex;
         } catch (Exception ex) {
             throw new IllegalStateException("负责人规划结果无法解析", ex);
         }
+    }
+
+    /**
+     * 解析任务数组。
+     *
+     * @param tasksNode 任务 JSON
+     * @return 任务草稿
+     */
+    private List<PlannedTaskDraft> parseTasks(JsonNode tasksNode) {
+        List<PlannedTaskDraft> tasks = new ArrayList<>();
+        // 没有任务数组时返回空列表。
+        if (tasksNode == null || !tasksNode.isArray()) {
+            return tasks;
+        }
+        for (JsonNode taskNode : tasksNode) {
+            // 逐条读取角色、标题和说明。
+            tasks.add(new PlannedTaskDraft(
+                    taskNode.path("role").asText(),
+                    taskNode.path("title").asText(),
+                    taskNode.path("instruction").asText()
+            ));
+        }
+        return tasks;
     }
 }

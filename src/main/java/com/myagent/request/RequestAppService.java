@@ -6,9 +6,16 @@ import com.myagent.artifact.ArtifactController;
 import com.myagent.artifact.mapper.ArtifactMapper;
 import com.myagent.artifact.po.ArtifactPO;
 import com.myagent.audit.AuditController;
+import com.myagent.confirmation.mapper.ConfirmationGateMapper;
+import com.myagent.confirmation.po.ConfirmationGatePO;
 import com.myagent.audit.AuditService;
 import com.myagent.audit.po.AuditLogPO;
 import com.myagent.orchestration.OrchestrationService;
+import com.myagent.plan.PlanController;
+import com.myagent.plan.mapper.LeadPlanMapper;
+import com.myagent.plan.mapper.PlannedTaskMapper;
+import com.myagent.plan.po.LeadPlanPO;
+import com.myagent.plan.po.PlannedTaskPO;
 import com.myagent.repository.mapper.RepositoryBindingMapper;
 import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.mapper.ActiveRequestLockMapper;
@@ -50,6 +57,12 @@ public class RequestAppService {
     private final AuditService auditService;
     /** 产物表访问。 */
     private final ArtifactMapper artifactMapper;
+    /** 负责人计划表访问。 */
+    private final LeadPlanMapper leadPlanMapper;
+    /** 分派任务表访问。 */
+    private final PlannedTaskMapper plannedTaskMapper;
+    /** 确认门表访问。 */
+    private final ConfirmationGateMapper confirmationGateMapper;
     /** 提交后的负责人规划。 */
     private final OrchestrationService orchestrationService;
 
@@ -61,6 +74,9 @@ public class RequestAppService {
      * @param repositoryBindingMapper   仓库绑定表访问
      * @param auditService              关键操作审计
      * @param artifactMapper            产物表访问
+     * @param leadPlanMapper            负责人计划表访问
+     * @param plannedTaskMapper         分派任务表访问
+     * @param confirmationGateMapper    确认门表访问
      * @param orchestrationService      负责人规划编排
      */
     public RequestAppService(
@@ -69,6 +85,9 @@ public class RequestAppService {
             RepositoryBindingMapper repositoryBindingMapper,
             AuditService auditService,
             ArtifactMapper artifactMapper,
+            LeadPlanMapper leadPlanMapper,
+            PlannedTaskMapper plannedTaskMapper,
+            ConfirmationGateMapper confirmationGateMapper,
             OrchestrationService orchestrationService
     ) {
         // 保存研发请求表访问。
@@ -81,6 +100,12 @@ public class RequestAppService {
         this.auditService = auditService;
         // 保存产物表访问。
         this.artifactMapper = artifactMapper;
+        // 保存负责人计划表访问。
+        this.leadPlanMapper = leadPlanMapper;
+        // 保存分派任务表访问。
+        this.plannedTaskMapper = plannedTaskMapper;
+        // 保存确认门表访问。
+        this.confirmationGateMapper = confirmationGateMapper;
         // 保存编排服务，提交成功后交给负责人规划。
         this.orchestrationService = orchestrationService;
     }
@@ -210,6 +235,48 @@ public class RequestAppService {
     }
 
     /**
+     * 返回当前有效的负责人计划和任务。
+     *
+     * @param requestId 研发请求 ID
+     * @return 当前计划
+     */
+    public PlanController.PlanResponse currentPlan(UUID requestId) {
+        // 先确认请求存在且属于当前工程师。
+        requireOwnedRequest(requestId);
+        // 只取当前 ACTIVE 计划，旧版本即使保留也不作为当前计划返回。
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, requestId)
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        // 计划尚未写出时按尚未就绪处理，方便测试轮询。
+        if (plan == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "负责人计划尚未写出");
+        }
+        // 按排序号取出该计划下的分派任务。
+        List<PlanController.TaskResponse> tasks = plannedTaskMapper.selectList(
+                        Wrappers.lambdaQuery(PlannedTaskPO.class)
+                                .eq(PlannedTaskPO::getPlanId, plan.getId())
+                                .orderByAsc(PlannedTaskPO::getSortNo)
+                )
+                .stream()
+                // 转成对外查询结构。
+                .map(this::toTaskResponse)
+                // 收集成列表返回。
+                .toList();
+        // 组装当前计划响应。
+        return new PlanController.PlanResponse(
+                plan.getId(),
+                plan.getVersionNo(),
+                plan.getMode(),
+                plan.getSummary(),
+                plan.getNeedsCodeChange(),
+                plan.getStatus(),
+                tasks
+        );
+    }
+
+    /**
      * 查出当前工程师自己请求的产物。
      *
      * @param requestId 研发请求 ID
@@ -280,7 +347,11 @@ public class RequestAppService {
             // 终态没有可执行动作。
             return List.of();
         }
-        // 第一版未结束请求只开放取消。
+        // 等待补充时，工程师可以回答负责人，也可以取消。
+        if ("WAITING_ENGINEER_REPLY".equals(status)) {
+            return List.of("REPLY", "CANCEL");
+        }
+        // 其他未结束请求当前开放取消。
         return List.of("CANCEL");
     }
 
@@ -317,6 +388,55 @@ public class RequestAppService {
                 Map.of("status", request.getStatus())
         );
         // 返回取消后的请求。
+        return toResponse(request);
+    }
+
+    /**
+     * 回答负责人的补充提问，并在事务提交后让负责人重新规划。
+     *
+     * @param requestId 研发请求 ID
+     * @param reply     补充回答
+     * @return 回答后的研发请求
+     */
+    @Transactional
+    public RequestController.RequestResponse reply(UUID requestId, RequestController.ReplyRequest reply) {
+        // 只能回答自己的请求。
+        DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 只有停在等待补充时才能回答。
+        if (!"WAITING_ENGINEER_REPLY".equals(request.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前请求不在等待补充");
+        }
+        // 取出当前待处理的补充提问。
+        ConfirmationGatePO gate = confirmationGateMapper.selectOne(
+                Wrappers.lambdaQuery(ConfirmationGatePO.class)
+                        .eq(ConfirmationGatePO::getRequestId, requestId)
+                        .eq(ConfirmationGatePO::getGateType, "ENGINEER_REPLY")
+                        .eq(ConfirmationGatePO::getStatus, "PENDING")
+        );
+        // 没有待回答的提问时不能继续。
+        if (gate == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前没有待回答的补充提问");
+        }
+        // 记下工程师回答，并把确认门标为已处理。
+        gate.setStatus("CONFIRMED");
+        gate.setEngineerId(currentEngineerId());
+        gate.setComment(reply.answer());
+        gate.setDecidedAt(OffsetDateTime.now());
+        confirmationGateMapper.updateById(gate);
+        // 回答后重新进入规划，等待负责人写出新计划。
+        request.setStatus("PLANNING");
+        request.setCurrentGate("NONE");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 事务提交后再重规划，避免负责人读到未提交的回答。
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 异步交给负责人重新规划。
+                orchestrationService.replan(requestId);
+            }
+        });
+        // 返回回答后的请求。
         return toResponse(request);
     }
 
@@ -431,6 +551,30 @@ public class RequestAppService {
                 log.getDetailJson(),
                 // 记录时间。
                 log.getCreatedAt()
+        );
+    }
+
+    /**
+     * 把分派任务 PO 转成接口响应。
+     *
+     * @param task 分派任务
+     * @return 接口响应
+     */
+    private PlanController.TaskResponse toTaskResponse(PlannedTaskPO task) {
+        // 响应只包含查询需要的字段。
+        return new PlanController.TaskResponse(
+                // 任务主键。
+                task.getId(),
+                // 角色。
+                task.getRole(),
+                // 标题。
+                task.getTitle(),
+                // 分派说明。
+                task.getInstruction(),
+                // 任务状态。
+                task.getStatus(),
+                // 顺序。
+                task.getSortNo()
         );
     }
 

@@ -84,6 +84,19 @@ public class RequestController {
     }
 
     /**
+     * 回答负责人的补充提问。回答后负责人会重新规划。
+     *
+     * @param id      研发请求 ID
+     * @param request 补充回答
+     * @return 回答后的研发请求
+     */
+    @PostMapping("/{id}/reply")
+    public RequestResponse reply(@PathVariable UUID id, @Valid @RequestBody ReplyRequest request) {
+        // 补充回答交给应用服务，随后异步重规划。
+        return requestAppService.reply(id, request);
+    }
+
+    /**
      * 提交研发请求的请求体。
      *
      * @param repositoryId 目标仓库绑定 ID
@@ -94,6 +107,16 @@ public class RequestController {
             @NotNull UUID repositoryId,
             @NotBlank String title,
             @NotBlank String rawRequest
+    ) {
+    }
+
+    /**
+     * 回答负责人补充提问的请求体。
+     *
+     * @param answer 工程师补充回答
+     */
+    public record ReplyRequest(
+            @NotBlank String answer
     ) {
     }
 
