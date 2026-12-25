@@ -97,6 +97,32 @@ public class RequestController {
     }
 
     /**
+     * 确认通过负责人发起的确认。可附带改稿正文。
+     *
+     * @param id      研发请求 ID
+     * @param request 确认说明，可空
+     * @return 确认后的研发请求
+     */
+    @PostMapping("/{id}/confirm")
+    public RequestResponse confirm(@PathVariable UUID id, @RequestBody(required = false) ConfirmRequest request) {
+        // 确认交给应用服务处理。
+        return requestAppService.confirm(id, request == null ? new ConfirmRequest(null, null) : request);
+    }
+
+    /**
+     * 退回负责人发起的确认，并留下原因。
+     *
+     * @param id      研发请求 ID
+     * @param request 退回原因
+     * @return 退回后的研发请求
+     */
+    @PostMapping("/{id}/reject-confirm")
+    public RequestResponse rejectConfirm(@PathVariable UUID id, @Valid @RequestBody RejectConfirmRequest request) {
+        // 退回交给应用服务处理。
+        return requestAppService.rejectConfirm(id, request);
+    }
+
+    /**
      * 提交研发请求的请求体。
      *
      * @param repositoryId 目标仓库绑定 ID
@@ -117,6 +143,28 @@ public class RequestController {
      */
     public record ReplyRequest(
             @NotBlank String answer
+    ) {
+    }
+
+    /**
+     * 确认或改稿确认的请求体。
+     *
+     * @param comment          备注，可空
+     * @param editedContentMd  工程师改稿后的正文，可空
+     */
+    public record ConfirmRequest(
+            String comment,
+            String editedContentMd
+    ) {
+    }
+
+    /**
+     * 退回确认的请求体。
+     *
+     * @param comment 退回原因
+     */
+    public record RejectConfirmRequest(
+            @NotBlank String comment
     ) {
     }
 

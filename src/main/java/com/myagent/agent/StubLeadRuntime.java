@@ -50,6 +50,18 @@ public class StubLeadRuntime implements LeadRuntime {
                     true
             );
         }
+        // 需要确认方案时，分派需求和产品，并在方案写出后等待确认。
+        if (raw.contains("请确认方案")) {
+            return LeadDecision.taskPlan(
+                    "先澄清需求并给出产品方案，确认后再继续",
+                    List.of(
+                            new PlannedTaskDraft("REQUIREMENT", "澄清筛选需求", "澄清事项列表筛选的目标和验收标准"),
+                            new PlannedTaskDraft("PRODUCT", "给出产品方案", "给出按状态筛选的产品方案")
+                    ),
+                    true,
+                    true
+            );
+        }
         // 补充回答之后，或其他需要协作的请求，分派后端和测试。
         return LeadDecision.taskPlan(
                 "需要按计划分派角色处理：" + request.getTitle(),

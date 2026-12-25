@@ -351,6 +351,10 @@ public class RequestAppService {
         if ("WAITING_ENGINEER_REPLY".equals(status)) {
             return List.of("REPLY", "CANCEL");
         }
+        // 等待确认时，工程师可以确认、退回或取消。
+        if ("WAITING_CONFIRM".equals(status)) {
+            return List.of("CONFIRM", "REJECT_CONFIRM", "CANCEL");
+        }
         // 其他未结束请求当前开放取消。
         return List.of("CANCEL");
     }
@@ -438,6 +442,144 @@ public class RequestAppService {
         });
         // 返回回答后的请求。
         return toResponse(request);
+    }
+
+    /**
+     * 确认通过当前确认门。如果带了改稿正文，就按改稿确认处理。
+     *
+     * @param requestId 研发请求 ID
+     * @param confirm   确认说明和可选改稿
+     * @return 确认后的研发请求
+     */
+    @Transactional
+    public RequestController.RequestResponse confirm(UUID requestId, RequestController.ConfirmRequest confirm) {
+        // 只能确认自己的请求。
+        DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 只有停在等待确认时才能确认。
+        if (!"WAITING_CONFIRM".equals(request.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前请求不在等待确认");
+        }
+        // 取出当前待处理确认门。
+        ConfirmationGatePO gate = pendingConfirmGate(requestId);
+        // 取出待确认产物。
+        ArtifactPO artifact = requireGateArtifact(gate);
+        boolean edited = confirm.editedContentMd() != null && !confirm.editedContentMd().isBlank();
+        // 改稿确认时，用工程师正文覆盖产物。
+        if (edited) {
+            artifact.setContentMd(confirm.editedContentMd());
+        }
+        // 产物标为已确认。
+        artifact.setStatus("CONFIRMED");
+        artifact.setConfirmedAt(OffsetDateTime.now());
+        artifactMapper.updateById(artifact);
+        // 确认门记为已确认或改稿确认。
+        gate.setStatus(edited ? "EDITED_CONFIRMED" : "CONFIRMED");
+        gate.setEngineerId(currentEngineerId());
+        gate.setComment(confirm.comment());
+        gate.setEditedContentMd(confirm.editedContentMd());
+        gate.setDecidedAt(OffsetDateTime.now());
+        confirmationGateMapper.updateById(gate);
+        // 确认完成后离开等待确认，后续任务可以继续。本工单先回到规划完成态。
+        request.setStatus("PLANNING");
+        request.setCurrentGate("NONE");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 确认动作写入审计。
+        auditService.append(
+                request.getEngineerId(),
+                request.getId(),
+                edited ? AuditService.GATE_EDIT_CONFIRM : AuditService.GATE_CONFIRM,
+                Map.of("gateType", gate.getGateType(), "artifactType", artifact.getArtifactType())
+        );
+        // 返回确认后的请求。
+        return toResponse(request);
+    }
+
+    /**
+     * 退回当前确认门。退回产品方案时保留已确认的需求澄清。
+     *
+     * @param requestId 研发请求 ID
+     * @param reject    退回原因
+     * @return 退回后的研发请求
+     */
+    @Transactional
+    public RequestController.RequestResponse rejectConfirm(UUID requestId, RequestController.RejectConfirmRequest reject) {
+        // 只能退回自己的请求。
+        DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 只有停在等待确认时才能退回。
+        if (!"WAITING_CONFIRM".equals(request.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前请求不在等待确认");
+        }
+        // 取出当前待处理确认门和产物。
+        ConfirmationGatePO gate = pendingConfirmGate(requestId);
+        ArtifactPO artifact = requireGateArtifact(gate);
+        // 只把当前待确认产物标为退回，已确认的需求澄清保持不动。
+        artifact.setStatus("REJECTED");
+        artifactMapper.updateById(artifact);
+        // 确认门记下退回原因。
+        gate.setStatus("REJECTED");
+        gate.setEngineerId(currentEngineerId());
+        gate.setComment(reject.comment());
+        gate.setDecidedAt(OffsetDateTime.now());
+        confirmationGateMapper.updateById(gate);
+        // 退回后进入返工，后续只重做受影响任务。
+        request.setStatus("REWORKING");
+        request.setCurrentGate("NONE");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 退回动作写入审计，详情里留下原因。
+        auditService.append(
+                request.getEngineerId(),
+                request.getId(),
+                AuditService.GATE_REJECT,
+                Map.of(
+                        "gateType", gate.getGateType(),
+                        "artifactType", artifact.getArtifactType(),
+                        "comment", reject.comment()
+                )
+        );
+        // 返回退回后的请求。
+        return toResponse(request);
+    }
+
+    /**
+     * 取出当前待处理的确认门。
+     *
+     * @param requestId 研发请求 ID
+     * @return 待处理确认门
+     */
+    private ConfirmationGatePO pendingConfirmGate(UUID requestId) {
+        // 同一请求同时只能有一条 PENDING 确认门。
+        ConfirmationGatePO gate = confirmationGateMapper.selectOne(
+                Wrappers.lambdaQuery(ConfirmationGatePO.class)
+                        .eq(ConfirmationGatePO::getRequestId, requestId)
+                        .eq(ConfirmationGatePO::getStatus, "PENDING")
+                        .ne(ConfirmationGatePO::getGateType, "ENGINEER_REPLY")
+        );
+        // 没有待确认事项时不能继续。
+        if (gate == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前没有待确认事项");
+        }
+        return gate;
+    }
+
+    /**
+     * 取出确认门指向的产物。
+     *
+     * @param gate 确认门
+     * @return 待确认产物
+     */
+    private ArtifactPO requireGateArtifact(ConfirmationGatePO gate) {
+        // 确认门必须指向一份产物。
+        if (gate.getArtifactId() == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前确认没有待确认产物");
+        }
+        ArtifactPO artifact = artifactMapper.selectById(gate.getArtifactId());
+        // 产物丢失时不能确认。
+        if (artifact == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "待确认产物不存在");
+        }
+        return artifact;
     }
 
     /**

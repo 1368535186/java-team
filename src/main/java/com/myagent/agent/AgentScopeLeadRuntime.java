@@ -29,7 +29,7 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
             如果信息不足，就向研发工程师追问。
             如果需要澄清、出方案、改代码或测试，就只分派本次真正需要的角色。
             必须只输出一段 JSON，不要 Markdown 代码块，字段如下：
-            {"mode":"DIRECT_ANSWER或TASK_PLAN或ASK_ENGINEER","summary":"计划说明","answerMd":"直接回答正文","question":"追问内容","needsCodeChange":false,"tasks":[{"role":"BACKEND","title":"任务标题","instruction":"分派说明"}]}
+            {"mode":"DIRECT_ANSWER或TASK_PLAN或ASK_ENGINEER","summary":"计划说明","answerMd":"直接回答正文","question":"追问内容","needsCodeChange":false,"confirmWhenNeeded":false,"tasks":[{"role":"BACKEND","title":"任务标题","instruction":"分派说明"}]}
             角色只能是 REQUIREMENT、PRODUCT、BACKEND、FRONTEND、TEST。
             直接回答、计划说明、追问和任务说明都必须使用中文。
             """;
@@ -137,6 +137,8 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
             String question = node.path("question").asText();
             // 读取是否改代码。
             boolean needsCodeChange = node.path("needsCodeChange").asBoolean(false);
+            // 读取是否需要确认。
+            boolean confirmWhenNeeded = node.path("confirmWhenNeeded").asBoolean(false);
             // 读取分派任务。
             List<PlannedTaskDraft> tasks = parseTasks(node.path("tasks"));
             if (LeadDecision.DIRECT_ANSWER.equals(mode)) {
@@ -146,7 +148,7 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
                 return LeadDecision.askEngineer(question);
             }
             if (LeadDecision.TASK_PLAN.equals(mode)) {
-                return LeadDecision.taskPlan(summary, tasks, needsCodeChange);
+                return LeadDecision.taskPlan(summary, tasks, needsCodeChange, confirmWhenNeeded);
             }
             throw new IllegalStateException("负责人返回了未知计划模式");
         } catch (IllegalStateException ex) {

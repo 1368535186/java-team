@@ -181,6 +181,9 @@ public class OrchestrationService {
             if (LeadDecision.DIRECT_ANSWER.equals(decision.mode())) {
                 // 直接回答：写产物、结束请求、释放锁。
                 completeDirectAnswer(latest, run, decision);
+            } else if (decision.confirmWhenNeeded()) {
+                // 负责人要求确认时，先写出待确认产物，再停住后续任务。
+                waitForConfirmation(latest, run, decision);
             } else {
                 // 任务计划只落当前分派的角色，未分派角色不启动。
                 latest.setPlanMode(LeadDecision.TASK_PLAN);
@@ -295,7 +298,7 @@ public class OrchestrationService {
         plan.setMode(decision.mode());
         plan.setSummary(decision.summary() == null || decision.summary().isBlank() ? "负责人已完成规划" : decision.summary());
         plan.setNeedsCodeChange(decision.needsCodeChange());
-        plan.setConfirmWhenNeeded(false);
+        plan.setConfirmWhenNeeded(decision.confirmWhenNeeded());
         plan.setStatus("ACTIVE");
         plan.setCreatedAt(OffsetDateTime.now());
         leadPlanMapper.insert(plan);
@@ -393,6 +396,87 @@ public class OrchestrationService {
         gate.setCreatedAt(OffsetDateTime.now());
         confirmationGateMapper.insert(gate);
         finishRun(run, "SUCCEEDED", decision.question(), null);
+    }
+
+    /**
+     * 负责人发起确认后，把请求停在等待确认。
+     *
+     * @param request  研发请求
+     * @param run      负责人执行记录
+     * @param decision 规划结果
+     */
+    private void waitForConfirmation(DevelopmentRequestPO request, CollaborationRunPO run, LeadDecision decision) {
+        // 先落下本次确认要用的中文产物。
+        ArtifactPO requirement = saveArtifact(
+                request,
+                run,
+                "REQUIREMENT_CLARIFICATION",
+                "CONFIRMED",
+                "需求澄清",
+                "筛选应按事项状态进行，验收时能按状态看到对应事项。"
+        );
+        ArtifactPO productPlan = saveArtifact(
+                request,
+                run,
+                "PRODUCT_PLAN",
+                "DRAFT",
+                "产品方案",
+                "列表页增加状态筛选，默认展示全部事项，选择状态后只显示对应事项。"
+        );
+        // 需求澄清在本切片先记为已确认，退回产品方案时要保留它。
+        requirement.setConfirmedAt(OffsetDateTime.now());
+        artifactMapper.updateById(requirement);
+        // 请求停在等待确认，后续任务保持 PENDING。
+        request.setStatus("WAITING_CONFIRM");
+        request.setPlanMode(LeadDecision.TASK_PLAN);
+        request.setCurrentGate("CONFIRM");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 写入待确认门，指向待确认的产品方案。
+        ConfirmationGatePO gate = new ConfirmationGatePO();
+        gate.setId(UUID.randomUUID());
+        gate.setRequestId(request.getId());
+        gate.setGateType("PLAN");
+        gate.setReason("产品方案需要工程师确认后才能继续");
+        gate.setArtifactId(productPlan.getId());
+        gate.setStatus("PENDING");
+        gate.setCreatedAt(OffsetDateTime.now());
+        confirmationGateMapper.insert(gate);
+        finishRun(run, "SUCCEEDED", decision.summary(), null);
+    }
+
+    /**
+     * 写入一条协作产物。
+     *
+     * @param request      研发请求
+     * @param run          负责人执行记录
+     * @param artifactType 产物类型
+     * @param status       产物状态
+     * @param title        标题
+     * @param contentMd    中文正文
+     * @return 已落库产物
+     */
+    private ArtifactPO saveArtifact(
+            DevelopmentRequestPO request,
+            CollaborationRunPO run,
+            String artifactType,
+            String status,
+            String title,
+            String contentMd
+    ) {
+        // 同一类型从第 1 版开始；本切片每种产物只写一版。
+        ArtifactPO artifact = new ArtifactPO();
+        artifact.setId(UUID.randomUUID());
+        artifact.setRequestId(request.getId());
+        artifact.setRunId(run.getId());
+        artifact.setArtifactType(artifactType);
+        artifact.setVersionNo(1);
+        artifact.setStatus(status);
+        artifact.setTitle(title);
+        artifact.setContentMd(contentMd);
+        artifact.setCreatedAt(OffsetDateTime.now());
+        artifactMapper.insert(artifact);
+        return artifact;
     }
 
     /**

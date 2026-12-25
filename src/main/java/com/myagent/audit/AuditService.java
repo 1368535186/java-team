@@ -22,6 +22,12 @@ public class AuditService {
     public static final String REQUEST_SUBMIT = "REQUEST_SUBMIT";
     /** 取消研发请求。 */
     public static final String REQUEST_CANCEL = "REQUEST_CANCEL";
+    /** 确认通过。 */
+    public static final String GATE_CONFIRM = "GATE_CONFIRM";
+    /** 退回确认。 */
+    public static final String GATE_REJECT = "GATE_REJECT";
+    /** 改稿后确认。 */
+    public static final String GATE_EDIT_CONFIRM = "GATE_EDIT_CONFIRM";
 
     /** 审计日志表访问。 */
     private final AuditLogMapper auditLogMapper;
