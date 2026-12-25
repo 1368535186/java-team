@@ -8,6 +8,7 @@ import com.myagent.request.mapper.ActiveRequestLockMapper;
 import com.myagent.request.mapper.DevelopmentRequestMapper;
 import com.myagent.request.po.ActiveRequestLockPO;
 import com.myagent.request.po.DevelopmentRequestPO;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -44,33 +45,32 @@ public class RequestAppService {
         if (repository == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "可协作仓库不存在");
         }
-        DevelopmentRequestPO active = developmentRequestMapper.selectOne(
-                Wrappers.lambdaQuery(DevelopmentRequestPO.class)
-                        .notIn(DevelopmentRequestPO::getStatus, TERMINAL_STATUSES)
-        );
-        if (active != null) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "已有未结束的研发请求，不能再提交");
+        if (hasUnfinishedRequest()) {
+            throw unfinishedRequestConflict();
         }
         DevelopmentRequestPO created = new DevelopmentRequestPO();
         created.setId(UUID.randomUUID());
-        created.setEngineerId(UUID.fromString(StpUtil.getLoginIdAsString()));
+        created.setEngineerId(currentEngineerId());
         created.setRepositoryId(request.repositoryId());
         created.setTitle(request.title());
         created.setRawRequest(request.rawRequest());
         created.setStatus("SUBMITTED");
         created.setPlanMode("UNDECIDED");
         created.setCurrentGate("NONE");
-        developmentRequestMapper.insert(created);
-
-        ActiveRequestLockPO lock = new ActiveRequestLockPO();
-        lock.setLockKey(GLOBAL_LOCK_KEY);
-        lock.setRequestId(created.getId());
-        activeRequestLockMapper.insert(lock);
+        try {
+            developmentRequestMapper.insert(created);
+            ActiveRequestLockPO lock = new ActiveRequestLockPO();
+            lock.setLockKey(GLOBAL_LOCK_KEY);
+            lock.setRequestId(created.getId());
+            activeRequestLockMapper.insert(lock);
+        } catch (DataIntegrityViolationException ex) {
+            throw unfinishedRequestConflict();
+        }
         return toResponse(created);
     }
 
     public List<RequestController.RequestResponse> list() {
-        UUID engineerId = UUID.fromString(StpUtil.getLoginIdAsString());
+        UUID engineerId = currentEngineerId();
         return developmentRequestMapper.selectList(
                         Wrappers.lambdaQuery(DevelopmentRequestPO.class)
                                 .eq(DevelopmentRequestPO::getEngineerId, engineerId)
@@ -110,16 +110,36 @@ public class RequestAppService {
         request.setFinishedAt(OffsetDateTime.now());
         request.setUpdatedAt(OffsetDateTime.now());
         developmentRequestMapper.updateById(request);
+        releaseLock(requestId);
+        return toResponse(request);
+    }
+
+    private boolean hasUnfinishedRequest() {
+        DevelopmentRequestPO active = developmentRequestMapper.selectOne(
+                Wrappers.lambdaQuery(DevelopmentRequestPO.class)
+                        .notIn(DevelopmentRequestPO::getStatus, TERMINAL_STATUSES)
+        );
+        return active != null || activeRequestLockMapper.selectById(GLOBAL_LOCK_KEY) != null;
+    }
+
+    private void releaseLock(UUID requestId) {
         activeRequestLockMapper.delete(
                 Wrappers.lambdaQuery(ActiveRequestLockPO.class)
                         .eq(ActiveRequestLockPO::getRequestId, requestId)
         );
-        return toResponse(request);
+    }
+
+    private ResponseStatusException unfinishedRequestConflict() {
+        return new ResponseStatusException(HttpStatus.CONFLICT, "已有未结束的研发请求，不能再提交");
+    }
+
+    private UUID currentEngineerId() {
+        return UUID.fromString(StpUtil.getLoginIdAsString());
     }
 
     private DevelopmentRequestPO requireOwnedRequest(UUID requestId) {
         DevelopmentRequestPO request = developmentRequestMapper.selectById(requestId);
-        UUID engineerId = UUID.fromString(StpUtil.getLoginIdAsString());
+        UUID engineerId = currentEngineerId();
         if (request == null || !engineerId.equals(request.getEngineerId())) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "研发请求不存在");
         }
