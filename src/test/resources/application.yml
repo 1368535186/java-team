@@ -1,11 +1,35 @@
 spring:
   datasource:
+    type: com.alibaba.druid.pool.DruidDataSource
+    driver-class-name: org.postgresql.Driver
     url: jdbc:postgresql://localhost:5432/myagent
     username: myagent
     password: myagent
+    druid:
+      initial-size: 1
+      min-idle: 1
+      max-active: 5
+      validation-query: SELECT 1
   flyway:
     enabled: true
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      database: 1
 
-myagent:
-  auth:
-    session-ttl-hours: 12
+sa-token:
+  token-name: Authorization
+  token-prefix: Bearer
+  timeout: 43200
+  is-read-cookie: false
+  is-read-header: true
+  is-log: false
+
+mybatis-plus:
+  type-handlers-package: com.myagent.persistence
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: input

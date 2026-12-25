@@ -1,8 +1,8 @@
 package com.myagent.health;
 
+import com.myagent.health.mapper.HealthMapper;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -14,10 +14,10 @@ import java.util.Map;
 @RequestMapping("/api/v1")
 public class HealthController {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final HealthMapper healthMapper;
 
-    public HealthController(JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    public HealthController(HealthMapper healthMapper) {
+        this.healthMapper = healthMapper;
     }
 
     @GetMapping("/health")
@@ -34,8 +34,8 @@ public class HealthController {
 
     private String databaseStatus() {
         try {
-            jdbcTemplate.queryForObject("SELECT 1", Integer.class);
-            return "UP";
+            Integer ping = healthMapper.ping();
+            return ping != null && ping == 1 ? "UP" : "DOWN";
         } catch (Exception ex) {
             return "DOWN";
         }

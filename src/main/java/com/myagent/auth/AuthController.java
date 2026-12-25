@@ -1,6 +1,5 @@
 package com.myagent.auth;
 
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import org.springframework.http.HttpStatus;
@@ -29,11 +28,8 @@ public class AuthController {
 
     @PostMapping("/logout")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void logout(HttpServletRequest request) {
-        String token = BearerTokens.from(request);
-        if (token != null) {
-            authService.logout(token);
-        }
+    public void logout() {
+        authService.logout();
     }
 
     public record LoginRequest(@NotBlank String username, @NotBlank String password) {
