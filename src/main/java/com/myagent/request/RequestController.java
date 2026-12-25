@@ -124,6 +124,8 @@ public class RequestController {
      * @param rawRequest       原始说明
      * @param status           当前状态
      * @param availableActions 当前可执行动作，未结束时包含 CANCEL
+     * @param workBranch       工作分支，直接回答时为空
+     * @param directAnswer     负责人直接回答，尚未作答时为空
      */
     public record RequestDetailResponse(
             UUID id,
@@ -131,7 +133,9 @@ public class RequestController {
             String title,
             String rawRequest,
             String status,
-            List<String> availableActions
+            List<String> availableActions,
+            String workBranch,
+            String directAnswer
     ) {
     }
 }

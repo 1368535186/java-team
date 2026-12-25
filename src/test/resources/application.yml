@@ -26,6 +26,12 @@ sa-token:
   is-read-header: true
   is-log: false
 
+myagent:
+  lead:
+    runtime: stub
+    model: deepseek:deepseek-v4-flash
+    workspace: .agentscope/workspace
+
 mybatis-plus:
   type-handlers-package: com.myagent.persistence
   configuration:

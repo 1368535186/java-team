@@ -1,15 +1,18 @@
 package com.myagent;
 
+import org.apache.ibatis.annotations.Mapper;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableAsync;
 
 /**
  * 研发协作后端启动入口。
- * 扫描 {@code com.myagent} 下的 MyBatis Mapper。
+ * 只扫描带 {@code @Mapper} 的接口，避免把业务接口误当成 Mapper。
  */
 @SpringBootApplication
-@MapperScan("com.myagent")
+@MapperScan(basePackages = "com.myagent", annotationClass = Mapper.class)
+@EnableAsync
 public class MyagentApplication {
 
     /**

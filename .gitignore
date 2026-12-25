@@ -3,4 +3,5 @@
 target/
 .DS_Store
 .env
+.agentscope/
 .mvn/wrapper/maven-wrapper.jar

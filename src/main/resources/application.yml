@@ -40,5 +40,11 @@ mybatis-plus:
     db-config:
       id-type: input
 
+myagent:
+  lead:
+    runtime: agentscope
+    model: deepseek:deepseek-v4-flash
+    workspace: .agentscope/workspace
+
 server:
   port: 8080

@@ -2,9 +2,13 @@ package com.myagent.request;
 
 import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.myagent.artifact.ArtifactController;
+import com.myagent.artifact.mapper.ArtifactMapper;
+import com.myagent.artifact.po.ArtifactPO;
 import com.myagent.audit.AuditController;
 import com.myagent.audit.AuditService;
 import com.myagent.audit.po.AuditLogPO;
+import com.myagent.orchestration.OrchestrationService;
 import com.myagent.repository.mapper.RepositoryBindingMapper;
 import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.mapper.ActiveRequestLockMapper;
@@ -15,6 +19,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.OffsetDateTime;
@@ -42,20 +48,28 @@ public class RequestAppService {
     private final RepositoryBindingMapper repositoryBindingMapper;
     /** 关键操作审计。 */
     private final AuditService auditService;
+    /** 产物表访问。 */
+    private final ArtifactMapper artifactMapper;
+    /** 提交后的负责人规划。 */
+    private final OrchestrationService orchestrationService;
 
     /**
-     * 注入研发请求、全局锁、仓库绑定 Mapper 和审计服务。
+     * 注入研发请求、全局锁、仓库绑定 Mapper、审计、产物和编排服务。
      *
      * @param developmentRequestMapper  研发请求表访问
      * @param activeRequestLockMapper   全局锁表访问
      * @param repositoryBindingMapper   仓库绑定表访问
      * @param auditService              关键操作审计
+     * @param artifactMapper            产物表访问
+     * @param orchestrationService      负责人规划编排
      */
     public RequestAppService(
             DevelopmentRequestMapper developmentRequestMapper,
             ActiveRequestLockMapper activeRequestLockMapper,
             RepositoryBindingMapper repositoryBindingMapper,
-            AuditService auditService
+            AuditService auditService,
+            ArtifactMapper artifactMapper,
+            OrchestrationService orchestrationService
     ) {
         // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
@@ -65,6 +79,10 @@ public class RequestAppService {
         this.repositoryBindingMapper = repositoryBindingMapper;
         // 保存审计服务，提交和取消成功后追加记录。
         this.auditService = auditService;
+        // 保存产物表访问。
+        this.artifactMapper = artifactMapper;
+        // 保存编排服务，提交成功后交给负责人规划。
+        this.orchestrationService = orchestrationService;
     }
 
     /**
@@ -127,6 +145,15 @@ public class RequestAppService {
                 AuditService.REQUEST_SUBMIT,
                 Map.of("title", created.getTitle())
         );
+        // 事务提交后再启动负责人规划，避免规划读到未提交数据。
+        UUID requestId = created.getId();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 异步交给负责人，不在 HTTP 请求里跑完整协作。
+                orchestrationService.start(requestId);
+            }
+        });
         // 把落库后的请求转成接口响应。
         return toResponse(created);
     }
@@ -161,7 +188,7 @@ public class RequestAppService {
     public RequestController.RequestDetailResponse detail(UUID requestId) {
         // 请求不存在或不属于当前工程师时，统一按不存在处理。
         DevelopmentRequestPO request = requireOwnedRequest(requestId);
-        // 详情额外带上当前可执行动作。
+        // 详情额外带上当前可执行动作、工作分支和直接回答。
         return new RequestController.RequestDetailResponse(
                 // 请求 ID。
                 request.getId(),
@@ -174,8 +201,53 @@ public class RequestAppService {
                 // 当前状态。
                 request.getStatus(),
                 // 当前可执行动作。
-                availableActions(request.getStatus())
+                availableActions(request.getStatus()),
+                // 工作分支，直接回答时为空。
+                request.getWorkBranch(),
+                // 最新直接回答正文，尚未作答时为空。
+                latestDirectAnswer(request.getId())
         );
+    }
+
+    /**
+     * 查出当前工程师自己请求的产物。
+     *
+     * @param requestId 研发请求 ID
+     * @return 产物列表
+     */
+    public List<ArtifactController.ArtifactResponse> artifacts(UUID requestId) {
+        // 先确认请求存在且属于当前工程师。
+        requireOwnedRequest(requestId);
+        // 按创建时间返回该请求的产物。
+        return artifactMapper.selectList(
+                        Wrappers.lambdaQuery(ArtifactPO.class)
+                                .eq(ArtifactPO::getRequestId, requestId)
+                                .orderByAsc(ArtifactPO::getCreatedAt)
+                )
+                .stream()
+                // 转成对外查询结构。
+                .map(this::toArtifactResponse)
+                // 收集成列表返回。
+                .toList();
+    }
+
+    /**
+     * 读取该请求最新一条直接回答正文。
+     *
+     * @param requestId 研发请求 ID
+     * @return 直接回答，没有时为空
+     */
+    private String latestDirectAnswer(UUID requestId) {
+        // 查出直接回答产物，新的在前。
+        ArtifactPO artifact = artifactMapper.selectOne(
+                Wrappers.lambdaQuery(ArtifactPO.class)
+                        .eq(ArtifactPO::getRequestId, requestId)
+                        .eq(ArtifactPO::getArtifactType, "DIRECT_ANSWER")
+                        .orderByDesc(ArtifactPO::getVersionNo)
+                        .last("LIMIT 1")
+        );
+        // 没有直接回答时返回空。
+        return artifact == null ? null : artifact.getContentMd();
     }
 
     /**
@@ -359,6 +431,32 @@ public class RequestAppService {
                 log.getDetailJson(),
                 // 记录时间。
                 log.getCreatedAt()
+        );
+    }
+
+    /**
+     * 把产物 PO 转成接口响应。
+     *
+     * @param artifact 产物
+     * @return 接口响应
+     */
+    private ArtifactController.ArtifactResponse toArtifactResponse(ArtifactPO artifact) {
+        // 响应只包含查询需要的字段。
+        return new ArtifactController.ArtifactResponse(
+                // 产物主键。
+                artifact.getId(),
+                // 产物类型。
+                artifact.getArtifactType(),
+                // 版本号。
+                artifact.getVersionNo(),
+                // 产物状态。
+                artifact.getStatus(),
+                // 标题。
+                artifact.getTitle(),
+                // Markdown 正文。
+                artifact.getContentMd(),
+                // 创建时间。
+                artifact.getCreatedAt()
         );
     }
 }

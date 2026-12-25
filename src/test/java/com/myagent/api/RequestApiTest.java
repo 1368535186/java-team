@@ -90,12 +90,17 @@ class RequestApiTest {
                 .andExpect(jsonPath("$.title").value("给事项列表增加筛选"))
                 .andExpect(jsonPath("$.status").value("SUBMITTED"));
 
-        // 列表里应能看到刚提交的请求。
-        mockMvc.perform(get("/api/v1/requests")
-                        .header("Authorization", "Bearer " + token))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].title").value("给事项列表增加筛选"))
-                .andExpect(jsonPath("$[0].status").value("SUBMITTED"));
+        // 提交后会进入负责人规划。
+        String requestId = objectMapper.readTree(
+                mockMvc.perform(get("/api/v1/requests")
+                                .header("Authorization", "Bearer " + token))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$[0].title").value("给事项列表增加筛选"))
+                        .andReturn()
+                        .getResponse()
+                        .getContentAsString()
+        ).get(0).get("id").asText();
+        waitUntilPlanning(token, requestId);
     }
 
     /**
@@ -108,11 +113,12 @@ class RequestApiTest {
         String requestId = submit(token);
 
         // 查询详情。
+        waitUntilPlanning(token, requestId);
         mockMvc.perform(get("/api/v1/requests/" + requestId)
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(requestId))
-                .andExpect(jsonPath("$.status").value("SUBMITTED"))
+                .andExpect(jsonPath("$.status").value("PLANNING"))
                 // 未结束请求当前只开放取消。
                 .andExpect(jsonPath("$.availableActions[0]").value("CANCEL"));
     }
@@ -224,6 +230,31 @@ class RequestApiTest {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.title").value("取消后再提交"))
                 .andExpect(jsonPath("$.status").value("SUBMITTED"));
+    }
+
+    /**
+     * 等待请求进入负责人规划。
+     *
+     * @param token     登录令牌
+     * @param requestId 研发请求 ID
+     */
+    private void waitUntilPlanning(String token, String requestId) throws Exception {
+        // 异步规划最多等 5 秒。
+        for (int i = 0; i < 25; i++) {
+            MvcResult result = mockMvc.perform(get("/api/v1/requests/" + requestId)
+                            .header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            String current = objectMapper.readTree(result.getResponse().getContentAsString()).get("status").asText();
+            // 进入规划或仍未结束即可继续后续断言。
+            if ("PLANNING".equals(current) || "SUBMITTED".equals(current)) {
+                if ("PLANNING".equals(current)) {
+                    return;
+                }
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("请求未进入负责人规划");
     }
 
     /**
