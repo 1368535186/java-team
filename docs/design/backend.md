@@ -228,6 +228,7 @@
 | GET | `/requests` | 请求列表 |
 | GET | `/requests/{id}` | 请求详情 |
 | POST | `/requests/{id}/cancel` | 取消 |
+| GET | `/requests/{id}/audit` | 该请求的审计记录 |
 | GET | `/requests/{id}/events` | SSE 进度 |
 | GET | `/requests/{id}/artifacts` | 产物列表 |
 | GET | `/requests/{id}/diff` | 当前 diff |

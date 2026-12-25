@@ -2,6 +2,9 @@ package com.myagent.request;
 
 import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.myagent.audit.AuditController;
+import com.myagent.audit.AuditService;
+import com.myagent.audit.po.AuditLogPO;
 import com.myagent.repository.mapper.RepositoryBindingMapper;
 import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.mapper.ActiveRequestLockMapper;
@@ -16,143 +19,346 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+/**
+ * 研发请求应用服务。负责提交、查询、取消，并守住“同一时间只处理一条未结束请求”。
+ */
 @Service
 public class RequestAppService {
 
+    /** 全局占用锁的固定键。第一版整库只允许一条进行中的研发请求。 */
     private static final String GLOBAL_LOCK_KEY = "GLOBAL";
+    /** 终态：进入这些状态后，锁会释放，工程师才能提交下一条。 */
     private static final Set<String> TERMINAL_STATUSES = Set.of("COMPLETED", "REJECTED", "FAILED", "CANCELLED");
 
+    /** 研发请求表访问。 */
     private final DevelopmentRequestMapper developmentRequestMapper;
+    /** 全局锁表访问。 */
     private final ActiveRequestLockMapper activeRequestLockMapper;
+    /** 仓库绑定表访问，提交前用来确认仓库存在。 */
     private final RepositoryBindingMapper repositoryBindingMapper;
+    /** 关键操作审计。 */
+    private final AuditService auditService;
 
+    /**
+     * 注入研发请求、全局锁、仓库绑定 Mapper 和审计服务。
+     *
+     * @param developmentRequestMapper  研发请求表访问
+     * @param activeRequestLockMapper   全局锁表访问
+     * @param repositoryBindingMapper   仓库绑定表访问
+     * @param auditService              关键操作审计
+     */
     public RequestAppService(
             DevelopmentRequestMapper developmentRequestMapper,
             ActiveRequestLockMapper activeRequestLockMapper,
-            RepositoryBindingMapper repositoryBindingMapper
+            RepositoryBindingMapper repositoryBindingMapper,
+            AuditService auditService
     ) {
+        // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
+        // 保存全局锁表访问。
         this.activeRequestLockMapper = activeRequestLockMapper;
+        // 保存仓库绑定表访问。
         this.repositoryBindingMapper = repositoryBindingMapper;
+        // 保存审计服务，提交和取消成功后追加记录。
+        this.auditService = auditService;
     }
 
+    /**
+     * 提交研发请求并加上全局锁。第二条未结束请求直接拒绝，不排队。
+     *
+     * @param request 提交内容
+     * @return 新建的研发请求
+     */
     @Transactional
     public RequestController.RequestResponse submit(RequestController.SubmitRequest request) {
+        // 先确认目标仓库存在，避免把请求挂到无效仓库上。
         RepositoryBindingPO repository = repositoryBindingMapper.selectById(request.repositoryId());
+        // 仓库不存在时不能继续提交。
         if (repository == null) {
+            // 仓库不存在时按客户端错误处理。
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "可协作仓库不存在");
         }
+        // 已有未结束请求或全局锁仍在时，拒绝第二条提交。
         if (hasUnfinishedRequest()) {
+            // 第二条请求返回 409，不排队。
             throw unfinishedRequestConflict();
         }
+        // 组装新请求。提交后状态为 SUBMITTED，计划模式尚未决定。
         DevelopmentRequestPO created = new DevelopmentRequestPO();
+        // 应用侧生成请求主键。
         created.setId(UUID.randomUUID());
+        // 提交人取当前登录工程师。
         created.setEngineerId(currentEngineerId());
+        // 请求挂到指定仓库。
         created.setRepositoryId(request.repositoryId());
+        // 写入标题。
         created.setTitle(request.title());
+        // 写入原始说明。
         created.setRawRequest(request.rawRequest());
+        // 新请求进入已提交状态。
         created.setStatus("SUBMITTED");
+        // 负责人尚未规划，计划模式未决定。
         created.setPlanMode("UNDECIDED");
+        // 当前没有待确认事项。
         created.setCurrentGate("NONE");
         try {
+            // 先写入研发请求，再写入全局锁，两者必须在同一事务里。
             developmentRequestMapper.insert(created);
+            // 唯一索引和全局锁一起挡住并发提交的第二条请求。
             ActiveRequestLockPO lock = new ActiveRequestLockPO();
+            // 第一版锁键固定为 GLOBAL。
             lock.setLockKey(GLOBAL_LOCK_KEY);
+            // 锁指向刚创建的研发请求。
             lock.setRequestId(created.getId());
+            // 写入全局锁，后续提交会看到占用。
             activeRequestLockMapper.insert(lock);
         } catch (DataIntegrityViolationException ex) {
+            // 并发下唯一约束冲突，对外仍按“已有未结束请求”返回 409。
             throw unfinishedRequestConflict();
         }
+        // 提交成功后追加审计，和请求落库在同一事务里。
+        auditService.append(
+                created.getEngineerId(),
+                created.getId(),
+                AuditService.REQUEST_SUBMIT,
+                Map.of("title", created.getTitle())
+        );
+        // 把落库后的请求转成接口响应。
         return toResponse(created);
     }
 
+    /**
+     * 列出当前工程师的研发请求，按创建时间从新到旧。
+     *
+     * @return 研发请求列表
+     */
     public List<RequestController.RequestResponse> list() {
+        // 只查当前登录工程师自己的请求。
         UUID engineerId = currentEngineerId();
+        // 按工程师过滤，并按创建时间倒序。
         return developmentRequestMapper.selectList(
                         Wrappers.lambdaQuery(DevelopmentRequestPO.class)
                                 .eq(DevelopmentRequestPO::getEngineerId, engineerId)
                                 .orderByDesc(DevelopmentRequestPO::getCreatedAt)
                 )
                 .stream()
+                // 列表项不带可执行动作，动作只在详情里返回。
                 .map(this::toResponse)
+                // 收集成列表返回。
                 .toList();
     }
 
+    /**
+     * 详情只返回当前工程师自己的请求。当前未结束时，可执行动作只有取消。
+     *
+     * @param requestId 研发请求 ID
+     * @return 详情
+     */
     public RequestController.RequestDetailResponse detail(UUID requestId) {
+        // 请求不存在或不属于当前工程师时，统一按不存在处理。
         DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 详情额外带上当前可执行动作。
         return new RequestController.RequestDetailResponse(
+                // 请求 ID。
                 request.getId(),
+                // 目标仓库。
                 request.getRepositoryId(),
+                // 标题。
                 request.getTitle(),
+                // 原始说明。
                 request.getRawRequest(),
+                // 当前状态。
                 request.getStatus(),
+                // 当前可执行动作。
                 availableActions(request.getStatus())
         );
     }
 
+    /**
+     * 查出当前工程师自己请求的审计记录。
+     *
+     * @param requestId 研发请求 ID
+     * @return 审计列表
+     */
+    public List<AuditController.AuditLogResponse> auditLogs(UUID requestId) {
+        // 先确认请求存在且属于当前工程师。
+        requireOwnedRequest(requestId);
+        // 再按时间顺序返回该请求的审计。
+        return auditService.listByRequestId(requestId)
+                .stream()
+                // 转成对外查询结构。
+                .map(this::toAuditResponse)
+                // 收集成列表返回。
+                .toList();
+    }
+
+    /**
+     * 根据状态计算当前可执行动作。终态没有动作，未结束时可以取消。
+     *
+     * @param status 请求状态
+     * @return 可执行动作列表
+     */
     private List<String> availableActions(String status) {
+        // 已结束的请求不能再取消。
         if (TERMINAL_STATUSES.contains(status)) {
+            // 终态没有可执行动作。
             return List.of();
         }
+        // 第一版未结束请求只开放取消。
         return List.of("CANCEL");
     }
 
+    /**
+     * 取消未结束请求，并释放全局锁。已结束的请求不能再取消。
+     *
+     * @param requestId 研发请求 ID
+     * @return 取消后的研发请求
+     */
     @Transactional
     public RequestController.RequestResponse cancel(UUID requestId) {
+        // 只能取消自己的请求。
         DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 终态请求不能再取消。
         if (TERMINAL_STATUSES.contains(request.getStatus())) {
+            // 已结束请求再取消，返回冲突。
             throw new ResponseStatusException(HttpStatus.CONFLICT, "研发请求已结束，不能取消");
         }
+        // 把状态改为已取消，并记下结束时间和更新时间。
         request.setStatus("CANCELLED");
+        // 记录进入终态的时间。
         request.setFinishedAt(OffsetDateTime.now());
+        // 同步更新时间。
         request.setUpdatedAt(OffsetDateTime.now());
+        // 把取消结果写回数据库。
         developmentRequestMapper.updateById(request);
+        // 取消后释放全局锁，工程师才能再提交下一条。
         releaseLock(requestId);
+        // 取消成功后追加审计，和状态更新在同一事务里。
+        auditService.append(
+                request.getEngineerId(),
+                request.getId(),
+                AuditService.REQUEST_CANCEL,
+                Map.of("status", request.getStatus())
+        );
+        // 返回取消后的请求。
         return toResponse(request);
     }
 
+    /**
+     * 未结束请求或全局锁任一存在，都视为当前已有占用。
+     *
+     * @return 当前是否已有未结束请求
+     */
     private boolean hasUnfinishedRequest() {
+        // 查出任意一条尚未进入终态的研发请求。
         DevelopmentRequestPO active = developmentRequestMapper.selectOne(
                 Wrappers.lambdaQuery(DevelopmentRequestPO.class)
                         .notIn(DevelopmentRequestPO::getStatus, TERMINAL_STATUSES)
         );
+        // 请求占用或锁占用，任一存在都拒绝新提交。
         return active != null || activeRequestLockMapper.selectById(GLOBAL_LOCK_KEY) != null;
     }
 
+    /**
+     * 按研发请求 ID 删除全局锁。
+     *
+     * @param requestId 研发请求 ID
+     */
     private void releaseLock(UUID requestId) {
+        // 只删除这条请求占用的锁，避免误删后续请求的锁。
         activeRequestLockMapper.delete(
                 Wrappers.lambdaQuery(ActiveRequestLockPO.class)
                         .eq(ActiveRequestLockPO::getRequestId, requestId)
         );
     }
 
+    /**
+     * 构造“已有未结束请求”的 409 异常。
+     *
+     * @return 冲突异常
+     */
     private ResponseStatusException unfinishedRequestConflict() {
+        // 第二条请求直接拒绝，不排队。
         return new ResponseStatusException(HttpStatus.CONFLICT, "已有未结束的研发请求，不能再提交");
     }
 
+    /**
+     * 从 Sa-Token 登录态取出当前工程师 ID。
+     *
+     * @return 当前工程师 ID
+     */
     private UUID currentEngineerId() {
+        // 登录时用工程师 ID 作为 loginId，这里按 UUID 解析回来。
         return UUID.fromString(StpUtil.getLoginIdAsString());
     }
 
+    /**
+     * 请求不存在或不属于当前工程师时，统一按不存在处理。
+     *
+     * @param requestId 研发请求 ID
+     * @return 当前工程师拥有的研发请求
+     */
     private DevelopmentRequestPO requireOwnedRequest(UUID requestId) {
+        // 先按主键取出请求。
         DevelopmentRequestPO request = developmentRequestMapper.selectById(requestId);
+        // 取出当前登录工程师，用来校验归属。
         UUID engineerId = currentEngineerId();
+        // 请求为空或不属于当前工程师时，都按不存在处理。
         if (request == null || !engineerId.equals(request.getEngineerId())) {
+            // 不区分“不存在”和“不是自己的”，避免泄露别人的请求。
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "研发请求不存在");
         }
+        // 校验通过后返回该请求。
         return request;
     }
 
+    /**
+     * 把研发请求 PO 转成列表/提交/取消响应。
+     *
+     * @param request 研发请求
+     * @return 接口响应
+     */
     private RequestController.RequestResponse toResponse(DevelopmentRequestPO request) {
+        // 响应只包含调用方需要的字段。
         return new RequestController.RequestResponse(
+                // 请求 ID。
                 request.getId(),
+                // 目标仓库。
                 request.getRepositoryId(),
+                // 标题。
                 request.getTitle(),
+                // 原始说明。
                 request.getRawRequest(),
+                // 当前状态。
                 request.getStatus()
+        );
+    }
+
+    /**
+     * 把审计 PO 转成接口响应。
+     *
+     * @param log 审计记录
+     * @return 接口响应
+     */
+    private AuditController.AuditLogResponse toAuditResponse(AuditLogPO log) {
+        // 响应只包含查询需要的字段。
+        return new AuditController.AuditLogResponse(
+                // 审计主键。
+                log.getId(),
+                // 操作人。
+                log.getEngineerId(),
+                // 相关研发请求。
+                log.getRequestId(),
+                // 动作名。
+                log.getAction(),
+                // 动作详情。
+                log.getDetailJson(),
+                // 记录时间。
+                log.getCreatedAt()
         );
     }
 }

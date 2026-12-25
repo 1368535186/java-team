@@ -15,37 +15,81 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * 研发请求的提交、列表、详情和取消。
+ */
 @RestController
 @RequestMapping("/api/v1/requests")
 public class RequestController {
 
+    /** 研发请求应用服务。 */
     private final RequestAppService requestAppService;
 
+    /**
+     * 注入研发请求应用服务。
+     *
+     * @param requestAppService 研发请求应用服务
+     */
     public RequestController(RequestAppService requestAppService) {
+        // 保存服务引用，后续接口都转给它处理。
         this.requestAppService = requestAppService;
     }
 
+    /**
+     * 提交一条研发请求。已有未结束请求时返回 409。
+     *
+     * @param request 仓库、标题和原始说明
+     * @return 新建的研发请求
+     */
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public RequestResponse submit(@Valid @RequestBody SubmitRequest request) {
+        // 提交逻辑由应用服务完成，包括仓库校验和全局锁。
         return requestAppService.submit(request);
     }
 
+    /**
+     * 当前工程师的研发请求列表，新的在前。
+     *
+     * @return 研发请求列表
+     */
     @GetMapping
     public List<RequestResponse> list() {
+        // 列表只返回当前登录工程师自己的请求。
         return requestAppService.list();
     }
 
+    /**
+     * 研发请求详情，包含当前状态和可执行动作。
+     *
+     * @param id 研发请求 ID
+     * @return 详情
+     */
     @GetMapping("/{id}")
     public RequestDetailResponse detail(@PathVariable UUID id) {
+        // 详情校验请求归属，并返回当前可执行动作。
         return requestAppService.detail(id);
     }
 
+    /**
+     * 取消尚未结束的研发请求。取消后可以再提交下一条。
+     *
+     * @param id 研发请求 ID
+     * @return 取消后的研发请求
+     */
     @PostMapping("/{id}/cancel")
     public RequestResponse cancel(@PathVariable UUID id) {
+        // 取消会把请求置为 CANCELLED，并释放全局锁。
         return requestAppService.cancel(id);
     }
 
+    /**
+     * 提交研发请求的请求体。
+     *
+     * @param repositoryId 目标仓库绑定 ID
+     * @param title        请求标题
+     * @param rawRequest   工程师提交的原始说明
+     */
     public record SubmitRequest(
             @NotNull UUID repositoryId,
             @NotBlank String title,
@@ -53,6 +97,15 @@ public class RequestController {
     ) {
     }
 
+    /**
+     * 研发请求列表项和提交/取消后的响应。
+     *
+     * @param id           研发请求 ID
+     * @param repositoryId 目标仓库绑定 ID
+     * @param title        请求标题
+     * @param rawRequest   原始说明
+     * @param status       当前状态
+     */
     public record RequestResponse(
             UUID id,
             UUID repositoryId,
@@ -62,6 +115,16 @@ public class RequestController {
     ) {
     }
 
+    /**
+     * 研发请求详情。
+     *
+     * @param id               研发请求 ID
+     * @param repositoryId     目标仓库绑定 ID
+     * @param title            请求标题
+     * @param rawRequest       原始说明
+     * @param status           当前状态
+     * @param availableActions 当前可执行动作，未结束时包含 CANCEL
+     */
     public record RequestDetailResponse(
             UUID id,
             UUID repositoryId,
