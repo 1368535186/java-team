@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: myagent-postgres
+    environment:
+      POSTGRES_DB: myagent
+      POSTGRES_USER: myagent
+      POSTGRES_PASSWORD: myagent
+    ports:
+      - "5432:5432"
+    volumes:
+      - myagent_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myagent -d myagent"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  flyway:
+    image: flyway/flyway:10-alpine
+    container_name: myagent-flyway
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./src/main/resources/db/migration:/flyway/sql:ro
+    command:
+      - -url=jdbc:postgresql://postgres:5432/myagent
+      - -user=myagent
+      - -password=myagent
+      - -connectRetries=20
+      - migrate
+
+volumes:
+  myagent_pgdata:

@@ -1,0 +1,19 @@
+spring:
+  application:
+    name: myagent
+  datasource:
+    url: jdbc:postgresql://localhost:5432/myagent
+    username: myagent
+    password: myagent
+  flyway:
+    enabled: true
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+
+server:
+  port: 8080
+
+myagent:
+  auth:
+    session-ttl-hours: 12
