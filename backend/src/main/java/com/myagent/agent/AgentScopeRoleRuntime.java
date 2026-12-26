@@ -48,8 +48,8 @@ public class AgentScopeRoleRuntime implements RoleRuntime {
     ) {
         // 按配置文件中的 Key 创建模型，避免只认环境变量。
         this.model = leadModelFactory.create();
-        // 保存工作区路径。
-        this.workspace = workspace;
+        // 工作区相对项目根目录，后端在 backend/ 启动时也能写到正确位置。
+        this.workspace = com.myagent.ProjectPaths.resolve(workspace).toString();
     }
 
     /**
@@ -113,7 +113,7 @@ public class AgentScopeRoleRuntime implements RoleRuntime {
                 request.getTitle(),
                 request.getRawRequest(),
                 repository.getName(),
-                repository.getLocalPath(),
+                com.myagent.ProjectPaths.resolve(repository.getLocalPath()).toString(),
                 task.getInstruction(),
                 blankToNone(currentArtifacts),
                 blankToNone(memorySummary),

@@ -2,6 +2,7 @@ package com.myagent.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.myagent.ProjectPaths;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -81,7 +82,7 @@ class CodeChangeApiTest {
         org.junit.jupiter.api.Assertions.assertTrue(workBranch.startsWith("req/"));
 
         // 示例仓库主工作区仍停在 main。
-        Process process = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "--abbrev-ref", "HEAD")
+        Process process = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "--abbrev-ref", "HEAD")
                 .start();
         String branch = new String(process.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, process.waitFor());
@@ -99,12 +100,12 @@ class CodeChangeApiTest {
         waitUntilWorkBranch(token, requestId);
 
         // 等待后端角色在工作区改出文件。
-        java.nio.file.Path worktreeFile = java.nio.file.Path.of(
-                ".worktrees", requestId, "src/main/java/demo/ItemQuery.java"
-        );
+        java.nio.file.Path worktreeFile = ProjectPaths.resolve(".worktrees")
+                .resolve(requestId)
+                .resolve("src/main/java/demo/ItemQuery.java");
         // 记下主工作区改动前的源文件内容。
         String original = java.nio.file.Files.readString(
-                java.nio.file.Path.of("samples/item-list/src/main/java/demo/ItemQuery.java")
+                ProjectPaths.resolve("samples/item-list/src/main/java/demo/ItemQuery.java")
         );
         // 工作区文件必须相对原文发生变化。
         String worktreeContent = waitUntilFileChanged(worktreeFile, original);
@@ -112,10 +113,10 @@ class CodeChangeApiTest {
 
         // 主工作区源文件仍与改动前一致。
         String mainContent = java.nio.file.Files.readString(
-                java.nio.file.Path.of("samples/item-list/src/main/java/demo/ItemQuery.java")
+                ProjectPaths.resolve("samples/item-list/src/main/java/demo/ItemQuery.java")
         );
         org.junit.jupiter.api.Assertions.assertEquals(original, mainContent);
-        Process process = new ProcessBuilder("git", "-C", "samples/item-list", "status", "--porcelain")
+        Process process = new ProcessBuilder("git", "-C", sampleRepo(), "status", "--porcelain")
                 .start();
         String status = new String(process.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, process.waitFor());
@@ -137,11 +138,11 @@ class CodeChangeApiTest {
         org.junit.jupiter.api.Assertions.assertEquals("REWORKING", detail.get("status").asText());
 
         // 工作分支仍停在起点提交，没有新的提交。
-        java.nio.file.Path worktree = java.nio.file.Path.of(".worktrees", requestId);
+        java.nio.file.Path worktree = ProjectPaths.resolve(".worktrees").resolve(requestId);
         Process head = new ProcessBuilder("git", "-C", worktree.toString(), "rev-parse", "HEAD").start();
         String worktreeHead = new String(head.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, head.waitFor());
-        Process mainHead = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "main").start();
+        Process mainHead = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "main").start();
         String sampleMainHead = new String(mainHead.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, mainHead.waitFor());
         org.junit.jupiter.api.Assertions.assertEquals(sampleMainHead, worktreeHead);
@@ -159,9 +160,9 @@ class CodeChangeApiTest {
         String workBranch = detail.get("workBranch").asText();
 
         // 等待工作分支出现新的提交。
-        java.nio.file.Path worktree = java.nio.file.Path.of(".worktrees", requestId);
+        java.nio.file.Path worktree = ProjectPaths.resolve(".worktrees").resolve(requestId);
         String committedHead = waitUntilWorktreeCommitted(worktree);
-        Process mainHead = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "main").start();
+        Process mainHead = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "main").start();
         String sampleMainHead = new String(mainHead.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, mainHead.waitFor());
         org.junit.jupiter.api.Assertions.assertNotEquals(sampleMainHead, committedHead);
@@ -171,7 +172,7 @@ class CodeChangeApiTest {
         String currentBranch = new String(branch.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, branch.waitFor());
         org.junit.jupiter.api.Assertions.assertEquals(workBranch, currentBranch);
-        Process mainBranch = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "--abbrev-ref", "HEAD").start();
+        Process mainBranch = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "--abbrev-ref", "HEAD").start();
         String sampleBranch = new String(mainBranch.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, mainBranch.waitFor());
         org.junit.jupiter.api.Assertions.assertEquals("main", sampleBranch);
@@ -185,7 +186,7 @@ class CodeChangeApiTest {
         // 先登录并提交一条会改代码且测试可通过的请求。
         String token = login();
         String requestId = submit(token, "给列表加筛选", "给示例事项列表增加按状态筛选");
-        waitUntilWorktreeCommitted(java.nio.file.Path.of(".worktrees", requestId));
+        waitUntilWorktreeCommitted(ProjectPaths.resolve(".worktrees").resolve(requestId));
 
         // 当前 diff 应包含工作区里的后端改动。
         mockMvc.perform(get("/api/v1/requests/" + requestId + "/diff")
@@ -219,7 +220,7 @@ class CodeChangeApiTest {
     @Test
     void completedRequestDoesNotMergeMain() throws Exception {
         // 先记下主分支当前提交。
-        Process before = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "main").start();
+        Process before = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "main").start();
         String mainBefore = new String(before.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, before.waitFor());
 
@@ -229,16 +230,16 @@ class CodeChangeApiTest {
         waitUntilStatus(token, requestId, "COMPLETED");
 
         // 主分支提交和工作区文件都保持原样。
-        Process after = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "main").start();
+        Process after = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "main").start();
         String mainAfter = new String(after.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, after.waitFor());
         org.junit.jupiter.api.Assertions.assertEquals(mainBefore, mainAfter);
-        Process branch = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "--abbrev-ref", "HEAD").start();
+        Process branch = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "--abbrev-ref", "HEAD").start();
         String current = new String(branch.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, branch.waitFor());
         org.junit.jupiter.api.Assertions.assertEquals("main", current);
         String mainFile = java.nio.file.Files.readString(
-                java.nio.file.Path.of("samples/item-list/src/main/java/demo/ItemQuery.java")
+                ProjectPaths.resolve("samples/item-list/src/main/java/demo/ItemQuery.java")
         );
         org.junit.jupiter.api.Assertions.assertFalse(mainFile.contains("按状态筛选事项"));
     }
@@ -386,7 +387,7 @@ class CodeChangeApiTest {
      * @return 工作区当前提交
      */
     private String waitUntilWorktreeCommitted(java.nio.file.Path worktree) throws Exception {
-        Process mainHeadProcess = new ProcessBuilder("git", "-C", "samples/item-list", "rev-parse", "main").start();
+        Process mainHeadProcess = new ProcessBuilder("git", "-C", sampleRepo(), "rev-parse", "main").start();
         String sampleMainHead = new String(mainHeadProcess.getInputStream().readAllBytes()).trim();
         org.junit.jupiter.api.Assertions.assertEquals(0, mainHeadProcess.waitFor());
         // 异步提交最多等 15 秒。
@@ -402,6 +403,16 @@ class CodeChangeApiTest {
             Thread.sleep(200);
         }
         throw new AssertionError("工作分支未在时限内提交：" + worktree);
+    }
+
+    /**
+     * 返回示例仓库的绝对路径，测试从 backend/ 启动时也能找到。
+     *
+     * @return 示例仓库路径
+     */
+    private String sampleRepo() {
+        // 示例仓库在项目根目录的 samples 下。
+        return ProjectPaths.resolve("samples/item-list").toString();
     }
 
     /**

@@ -2,6 +2,7 @@ package com.myagent.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.myagent.ProjectPaths;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -75,13 +76,13 @@ class FrontendChangeApiTest {
         waitUntilWorkBranch(token, requestId);
 
         // 等待前端角色在工作区改出页面。
-        java.nio.file.Path worktreeFile = java.nio.file.Path.of(".worktrees", requestId, "web/index.html");
-        String original = java.nio.file.Files.readString(java.nio.file.Path.of("samples/item-list/web/index.html"));
+        java.nio.file.Path worktreeFile = ProjectPaths.resolve(".worktrees").resolve(requestId).resolve("web/index.html");
+        String original = java.nio.file.Files.readString(ProjectPaths.resolve("samples/item-list/web/index.html"));
         String worktreeContent = waitUntilFileChanged(worktreeFile, original);
         org.junit.jupiter.api.Assertions.assertNotEquals(original, worktreeContent);
 
         // 主工作区页面保持不动。
-        String mainContent = java.nio.file.Files.readString(java.nio.file.Path.of("samples/item-list/web/index.html"));
+        String mainContent = java.nio.file.Files.readString(ProjectPaths.resolve("samples/item-list/web/index.html"));
         org.junit.jupiter.api.Assertions.assertEquals(original, mainContent);
     }
 

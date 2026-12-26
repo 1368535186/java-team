@@ -1,6 +1,6 @@
 # 应用库表字段与关系
 
-本文说明当前已经落地的 PostgreSQL 应用库。迁移脚本在 `src/main/resources/db/migration/`，库名 `myagent`。
+本文说明当前已经落地的 PostgreSQL 应用库。迁移脚本在 `backend/src/main/resources/db/migration/`，库名 `myagent`。
 
 第一版数据分成三块，互不混用：
 

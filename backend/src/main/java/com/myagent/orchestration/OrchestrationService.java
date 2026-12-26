@@ -932,7 +932,7 @@ public class OrchestrationService {
     private String knowledgeSummary(RepositoryBindingPO repository) {
         // 第一版先尝试读取仓库 README，读不到就交给角色在无文档情况下继续。
         try {
-            java.nio.file.Path readme = java.nio.file.Path.of(repository.getLocalPath(), "README.md");
+            java.nio.file.Path readme = com.myagent.ProjectPaths.resolve(repository.getLocalPath()).resolve("README.md");
             if (java.nio.file.Files.exists(readme)) {
                 return java.nio.file.Files.readString(readme);
             }

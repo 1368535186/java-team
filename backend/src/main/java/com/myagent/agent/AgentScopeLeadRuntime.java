@@ -61,7 +61,7 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
                 .name("lead")
                 .sysPrompt(SYS_PROMPT)
                 .model(model)
-                .workspace(Path.of(workspace))
+                .workspace(com.myagent.ProjectPaths.resolve(workspace))
                 .disableFilesystemTools()
                 .disableShellTool()
                 .disableWebTools()
@@ -96,7 +96,7 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
                 request.getTitle(),
                 request.getRawRequest(),
                 repository.getName(),
-                repository.getLocalPath(),
+                com.myagent.ProjectPaths.resolve(repository.getLocalPath()).toString(),
                 repository.getDefaultBranch(),
                 engineerReply == null || engineerReply.isBlank() ? "无" : engineerReply
         );

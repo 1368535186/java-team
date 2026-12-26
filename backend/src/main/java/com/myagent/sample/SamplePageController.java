@@ -1,5 +1,6 @@
 package com.myagent.sample;
 
+import com.myagent.ProjectPaths;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -23,7 +24,7 @@ public class SamplePageController {
     @GetMapping(value = "/sample/item-list", produces = MediaType.TEXT_HTML_VALUE)
     public ResponseEntity<String> itemListPage() throws Exception {
         // 示例页面放在示例仓库里，不写入应用数据库。
-        Path page = Path.of("samples/item-list/web/index.html");
+        Path page = ProjectPaths.resolve("samples/item-list/web/index.html");
         // 页面缺失时按未找到处理。
         if (!Files.isRegularFile(page)) {
             return ResponseEntity.notFound().build();

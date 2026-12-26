@@ -1,4 +1,0 @@
-# 复制为 config/deepseek.yml 后填写真实 Key。
-myagent:
-  lead:
-    api-key: 在这里填写 DeepSeek Key

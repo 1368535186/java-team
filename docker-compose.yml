@@ -34,7 +34,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - ./src/main/resources/db/migration:/flyway/sql:ro
+      - ./backend/src/main/resources/db/migration:/flyway/sql:ro
     command:
       - -url=jdbc:postgresql://postgres:5432/myagent
       - -user=myagent
@@ -43,7 +43,7 @@ services:
       - migrate
 
   app:
-    build: .
+    build: ./backend
     container_name: myagent-app
     depends_on:
       postgres:
@@ -61,6 +61,7 @@ services:
     volumes:
       - ./samples/item-list:/app/samples/item-list
       - ./.worktrees:/app/.worktrees
+      - ./backend/config:/app/config
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /app
 

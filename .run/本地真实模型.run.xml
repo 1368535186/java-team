@@ -2,6 +2,7 @@
   <configuration default="false" name="本地真实模型" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
     <module name="myagent" />
     <option name="SPRING_BOOT_MAIN_CLASS" value="com.myagent.MyagentApplication" />
+    <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/backend" />
     <method v="2">
       <option name="Make" enabled="true" />
     </method>

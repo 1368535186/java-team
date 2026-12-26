@@ -2,7 +2,9 @@ spring:
   application:
     name: myagent
   config:
-    import: optional:file:./config/deepseek.yml
+    import:
+      - optional:file:./config/deepseek.yml
+      - optional:file:./backend/config/deepseek.yml
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
     driver-class-name: org.postgresql.Driver
