@@ -3,7 +3,10 @@
 target/
 .DS_Store
 .env
+config/deepseek.yml
 .agentscope/
 .worktrees/
 samples/item-list/target/
 .mvn/wrapper/maven-wrapper.jar
+frontend/node_modules/
+frontend/dist/

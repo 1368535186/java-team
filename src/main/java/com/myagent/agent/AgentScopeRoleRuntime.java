@@ -5,6 +5,7 @@ import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.po.DevelopmentRequestPO;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.Model;
 import io.agentscope.harness.agent.HarnessAgent;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -30,23 +31,23 @@ public class AgentScopeRoleRuntime implements RoleRuntime {
             内容至少包括实现方案和验收口径。只输出 Markdown，不要解释过程。
             """;
 
-    /** 模型标识。 */
-    private final String model;
+    /** 按配置创建的模型。 */
+    private final Model model;
     /** 工作区路径。 */
     private final String workspace;
 
     /**
      * 保存模型和仓库工作区配置。
      *
-     * @param model     模型标识
-     * @param workspace 工作区路径
+     * @param leadModelFactory 按配置创建模型
+     * @param workspace        工作区路径
      */
     public AgentScopeRoleRuntime(
-            @Value("${myagent.lead.model}") String model,
+            LeadModelFactory leadModelFactory,
             @Value("${myagent.lead.workspace}") String workspace
     ) {
-        // 保存模型标识。
-        this.model = model;
+        // 按配置文件中的 Key 创建模型，避免只认环境变量。
+        this.model = leadModelFactory.create();
         // 保存工作区路径。
         this.workspace = workspace;
     }

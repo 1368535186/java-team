@@ -678,6 +678,62 @@ public class OrchestrationService {
     }
 
     /**
+     * 工程师退回产品方案后，只重做产品角色，并再次等待确认。
+     *
+     * @param requestId 研发请求 ID
+     */
+    @Async
+    @Transactional
+    public void reworkAfterReject(UUID requestId) {
+        // 重新读出请求，避免使用退回时的过期状态。
+        DevelopmentRequestPO request = developmentRequestMapper.selectById(requestId);
+        // 请求不存在、已结束或不在返工中时不再重做。
+        if (request == null || TERMINAL_STATUSES.contains(request.getStatus())
+                || !"REWORKING".equals(request.getStatus())) {
+            return;
+        }
+        // 读取目标仓库，作为产品角色输入。
+        RepositoryBindingPO repository = repositoryBindingMapper.selectById(request.getRepositoryId());
+        // 只取当前有效计划，旧计划不参与返工。
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, requestId)
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        // 没有有效计划时无法重做产品方案。
+        if (plan == null) {
+            failRequest(requestId, null, "退回后找不到当前计划，不能重做产品方案");
+            return;
+        }
+        // 只取当前计划里的产品任务，已确认的需求澄清不重做。
+        PlannedTaskPO productTask = plannedTaskMapper.selectOne(
+                Wrappers.lambdaQuery(PlannedTaskPO.class)
+                        .eq(PlannedTaskPO::getPlanId, plan.getId())
+                        .eq(PlannedTaskPO::getRole, "PRODUCT")
+                        .last("LIMIT 1")
+        );
+        // 本次计划没有产品角色时，退回后无法继续。
+        if (productTask == null) {
+            failRequest(requestId, null, "当前计划没有产品角色，不能重做产品方案");
+            return;
+        }
+        try {
+            // 记下返工进度，再只执行产品角色。
+            progressEventService.append(requestId, ProgressEventService.STATUS_CHANGED, "REWORKING");
+            executeRoleTask(request, repository, productTask);
+            // 重新读出请求，确认返工期间没有被取消。
+            DevelopmentRequestPO afterRework = developmentRequestMapper.selectById(requestId);
+            if (afterRework != null && !TERMINAL_STATUSES.contains(afterRework.getStatus())) {
+                // 新产品方案写出后，再次停在等待确认。
+                waitForConfirmation(afterRework, null, LeadDecision.taskPlan(plan.getSummary(), List.of(), true, true));
+            }
+        } catch (Exception ex) {
+            // 产品重做失败时结束请求，避免一直占着。
+            failRequest(requestId, null, ex.getMessage());
+        }
+    }
+
+    /**
      * 按当前计划执行被分派的后端和前端角色。
      *
      * @param request    研发请求
@@ -961,7 +1017,10 @@ public class OrchestrationService {
             developmentRequestMapper.updateById(request);
             releaseLock(requestId);
         }
-        finishRun(run, "FAILED", null, message);
+        // 没有执行记录时只结束请求，避免空指针。
+        if (run != null) {
+            finishRun(run, "FAILED", null, message);
+        }
     }
 
     /**

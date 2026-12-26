@@ -56,6 +56,10 @@ public class StubRoleRuntime implements RoleRuntime {
         if ("BACKEND".equals(task.getRole())) {
             return changeBackendInWorktree(request);
         }
+        // 前端角色只在请求工作区改示例列表页。
+        if ("FRONTEND".equals(task.getRole())) {
+            return changeFrontendInWorktree(request);
+        }
         // 测试角色给出中文测试说明，真正的通过或失败由执行服务判定。
         if ("TEST".equals(task.getRole())) {
             return new RoleResult(
@@ -64,7 +68,7 @@ public class StubRoleRuntime implements RoleRuntime {
                     "已在请求工作区执行验证。测试未通过时不得提交工作分支。"
             );
         }
-        // 本工单不执行前端角色。
+        // 未识别的角色直接失败，避免静默跳过。
         throw new IllegalStateException("当前工单不执行角色：" + task.getRole());
     }
 
@@ -96,6 +100,38 @@ public class StubRoleRuntime implements RoleRuntime {
             throw ex;
         } catch (Exception ex) {
             throw new IllegalStateException("后端角色改代码失败", ex);
+        }
+    }
+
+    /**
+     * 在工作区修改示例列表页，主工作区保持不动。
+     *
+     * @param request 研发请求
+     * @return 前端改动说明
+     */
+    private RoleResult changeFrontendInWorktree(DevelopmentRequestPO request) {
+        try {
+            // 没有工作区时不能改页面。
+            if (request.getWorktreePath() == null || request.getWorktreePath().isBlank()) {
+                throw new IllegalStateException("工作区尚未创建，不能改页面");
+            }
+            // 只改工作区里的示例列表页。
+            Path file = Path.of(request.getWorktreePath(), "web/index.html");
+            // 读出工作区当前页面内容。
+            String original = Files.readString(file);
+            // 把“全部事项”改成按状态筛选，形成可观察的页面改动。
+            String updated = original.replace("全部事项", "按状态筛选");
+            Files.writeString(file, updated);
+            // 返回中文前端改动说明。
+            return new RoleResult(
+                    "FRONTEND_CHANGE",
+                    "前端改动",
+                    "已在工作分支修改示例事项列表页，主工作区未改动。"
+            );
+        } catch (IllegalStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("前端角色改页面失败", ex);
         }
     }
 }

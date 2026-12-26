@@ -32,6 +32,8 @@ class HealthApiTest {
                 // 整体状态、应用状态、数据库状态都应是 UP。
                 .andExpect(jsonPath("$.status").value("UP"))
                 .andExpect(jsonPath("$.application").value("UP"))
-                .andExpect(jsonPath("$.database").value("UP"));
+                .andExpect(jsonPath("$.database").value("UP"))
+                // Docker 可用性也要暴露出来，方便判断测试执行环境。
+                .andExpect(jsonPath("$.docker").value("UP"));
     }
 }

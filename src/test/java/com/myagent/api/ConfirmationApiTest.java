@@ -154,6 +154,14 @@ class ConfirmationApiTest {
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.action=='GATE_REJECT')]").isNotEmpty());
+
+        // 退回后应只重做产品方案，并再次停在等待确认。
+        waitUntilStatus(token, requestId, "WAITING_CONFIRM");
+        mockMvc.perform(get("/api/v1/requests/" + requestId + "/artifacts")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.artifactType=='PRODUCT_PLAN' && @.status=='DRAFT')]").isNotEmpty())
+                .andExpect(jsonPath("$[?(@.artifactType=='REQUIREMENT_CLARIFICATION')].status").value(hasItems("CONFIRMED")));
     }
 
     /**

@@ -20,7 +20,14 @@ public class SaTokenConfig implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         // 未登录访问受保护接口时，Sa-Token 抛出 NotLoginException。
-        registry.addInterceptor(new SaInterceptor(handle -> StpUtil.checkLogin()))
+        registry.addInterceptor(new SaInterceptor(handle -> {
+                    // 跨域预检不校验登录，否则 React 开发服务器过不去。
+                    if ("OPTIONS".equalsIgnoreCase(cn.dev33.satoken.context.SaHolder.getRequest().getMethod())) {
+                        return;
+                    }
+                    // 其余业务请求必须已登录。
+                    StpUtil.checkLogin();
+                }))
                 // 业务接口统一要求登录。
                 .addPathPatterns("/api/v1/**")
                 // 健康检查和登录本身必须匿名可访问。

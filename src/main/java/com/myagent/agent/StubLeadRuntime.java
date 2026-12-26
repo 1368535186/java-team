@@ -50,6 +50,14 @@ public class StubLeadRuntime implements LeadRuntime {
                     true
             );
         }
+        // 只改前端时，只分派前端角色。
+        if (raw.contains("只改") && raw.contains("前端")) {
+            return LeadDecision.taskPlan(
+                    "只改前端页面，不必分派其他角色",
+                    List.of(new PlannedTaskDraft("FRONTEND", "修改列表页", "只改示例事项列表的前端页面")),
+                    true
+            );
+        }
         // 需要澄清和出方案时，只分派需求和产品角色。
         if (raw.contains("请澄清并给出方案")) {
             return LeadDecision.taskPlan(

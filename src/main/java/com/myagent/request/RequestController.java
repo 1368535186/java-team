@@ -209,6 +209,7 @@ public class RequestController {
      * @param availableActions 当前可执行动作，未结束时包含 CANCEL
      * @param workBranch       工作分支，直接回答时为空
      * @param directAnswer     负责人直接回答，尚未作答时为空
+     * @param testStatus       最近一次测试状态，尚未执行时为空
      */
     public record RequestDetailResponse(
             UUID id,
@@ -218,7 +219,8 @@ public class RequestController {
             String status,
             List<String> availableActions,
             String workBranch,
-            String directAnswer
+            String directAnswer,
+            String testStatus
     ) {
     }
 

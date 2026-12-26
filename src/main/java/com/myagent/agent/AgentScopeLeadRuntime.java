@@ -6,6 +6,7 @@ import com.myagent.repository.po.RepositoryBindingPO;
 import com.myagent.request.po.DevelopmentRequestPO;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.Model;
 import io.agentscope.harness.agent.HarnessAgent;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -42,17 +43,19 @@ public class AgentScopeLeadRuntime implements LeadRuntime {
     /**
      * 按配置创建负责人 Harness。
      *
-     * @param objectMapper JSON 解析器
-     * @param model        模型标识，例如 deepseek:deepseek-v4-flash
-     * @param workspace    工作区路径
+     * @param objectMapper     JSON 解析器
+     * @param leadModelFactory 按配置创建模型
+     * @param workspace        工作区路径
      */
     public AgentScopeLeadRuntime(
             ObjectMapper objectMapper,
-            @Value("${myagent.lead.model}") String model,
+            LeadModelFactory leadModelFactory,
             @Value("${myagent.lead.workspace}") String workspace
     ) {
         // 保存 JSON 解析器。
         this.objectMapper = objectMapper;
+        // 按配置文件中的 Key 创建模型，避免只认环境变量。
+        Model model = leadModelFactory.create();
         // 负责人默认只读，关闭改文件、shell 和网页工具。
         this.leadAgent = HarnessAgent.builder()
                 .name("lead")

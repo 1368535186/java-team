@@ -10,6 +10,8 @@ import com.myagent.confirmation.mapper.ConfirmationGateMapper;
 import com.myagent.confirmation.po.ConfirmationGatePO;
 import com.myagent.audit.AuditService;
 import com.myagent.audit.po.AuditLogPO;
+import com.myagent.execution.mapper.TestExecutionMapper;
+import com.myagent.execution.po.TestExecutionPO;
 import com.myagent.git.GitService;
 import com.myagent.orchestration.OrchestrationService;
 import com.myagent.plan.PlanController;
@@ -73,6 +75,8 @@ public class RequestAppService {
     private final OrchestrationService orchestrationService;
     /** Git 服务，用来读取当前 diff。 */
     private final GitService gitService;
+    /** 测试执行表访问。 */
+    private final TestExecutionMapper testExecutionMapper;
 
     /**
      * 注入研发请求、全局锁、仓库绑定 Mapper、审计、产物和编排服务。
@@ -88,6 +92,7 @@ public class RequestAppService {
      * @param memoryEntryMapper         正式记忆表访问
      * @param orchestrationService      负责人规划编排
      * @param gitService                Git 服务
+     * @param testExecutionMapper       测试执行表访问
      */
     public RequestAppService(
             DevelopmentRequestMapper developmentRequestMapper,
@@ -100,7 +105,8 @@ public class RequestAppService {
             ConfirmationGateMapper confirmationGateMapper,
             MemoryEntryMapper memoryEntryMapper,
             OrchestrationService orchestrationService,
-            GitService gitService
+            GitService gitService,
+            TestExecutionMapper testExecutionMapper
     ) {
         // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
@@ -124,6 +130,8 @@ public class RequestAppService {
         this.orchestrationService = orchestrationService;
         // 保存 Git 服务，详情和 diff 查询会用到。
         this.gitService = gitService;
+        // 保存测试执行表访问，详情里返回最近一次测试情况。
+        this.testExecutionMapper = testExecutionMapper;
     }
 
     /**
@@ -246,7 +254,9 @@ public class RequestAppService {
                 // 工作分支，直接回答时为空。
                 request.getWorkBranch(),
                 // 最新直接回答正文，尚未作答时为空。
-                latestDirectAnswer(request.getId())
+                latestDirectAnswer(request.getId()),
+                // 最近一次测试状态，尚未执行时为空。
+                latestTestStatus(request.getId())
         );
     }
 
@@ -350,6 +360,24 @@ public class RequestAppService {
         );
         // 没有直接回答时返回空。
         return artifact == null ? null : artifact.getContentMd();
+    }
+
+    /**
+     * 读取该请求最近一次测试状态。
+     *
+     * @param requestId 研发请求 ID
+     * @return 测试状态，没有时为空
+     */
+    private String latestTestStatus(UUID requestId) {
+        // 按开始时间取最近一次测试执行。
+        TestExecutionPO execution = testExecutionMapper.selectOne(
+                Wrappers.lambdaQuery(TestExecutionPO.class)
+                        .eq(TestExecutionPO::getRequestId, requestId)
+                        .orderByDesc(TestExecutionPO::getStartedAt)
+                        .last("LIMIT 1")
+        );
+        // 尚未执行测试时返回空。
+        return execution == null ? null : execution.getStatus();
     }
 
     /**
@@ -640,6 +668,14 @@ public class RequestAppService {
                         "comment", reject.comment()
                 )
         );
+        // 事务提交后再重做产品方案，避免读到未提交的退回结果。
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 退回后只重做受影响的产品方案，需求澄清保持已确认。
+                orchestrationService.reworkAfterReject(requestId);
+            }
+        });
         // 返回退回后的请求。
         return toResponse(request);
     }
