@@ -163,11 +163,12 @@ class LeadTaskPlanApiTest {
             org.junit.jupiter.api.Assertions.assertNotEquals("REQUIREMENT", task.get("role").asText());
         }
 
-        // 本工单只规划，不启动角色执行。
+        // 只改后端时可以完成实现，但未分派角色仍然不会开工。
+        waitUntilStatus(token, requestId, "COMPLETED");
         mockMvc.perform(get("/api/v1/requests/" + requestId)
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("PLANNING"));
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
     }
 
     /**

@@ -11,6 +11,8 @@ import com.myagent.artifact.po.ArtifactPO;
 import com.myagent.confirmation.mapper.ConfirmationGateMapper;
 import com.myagent.confirmation.po.ConfirmationGatePO;
 import com.myagent.event.ProgressEventService;
+import com.myagent.execution.TestExecutionService;
+import com.myagent.git.GitService;
 import com.myagent.memory.mapper.MemoryEntryMapper;
 import com.myagent.memory.po.MemoryEntryPO;
 import com.myagent.orchestration.mapper.CollaborationRunMapper;
@@ -25,6 +27,8 @@ import com.myagent.request.mapper.ActiveRequestLockMapper;
 import com.myagent.request.mapper.DevelopmentRequestMapper;
 import com.myagent.request.po.ActiveRequestLockPO;
 import com.myagent.request.po.DevelopmentRequestPO;
+import com.myagent.workspace.WorkspaceService;
+import com.myagent.workspace.po.WorkspaceSnapshotPO;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -67,6 +71,12 @@ public class OrchestrationService {
     private final ProgressEventService progressEventService;
     /** 正式记忆表访问。 */
     private final MemoryEntryMapper memoryEntryMapper;
+    /** 工作区服务。 */
+    private final WorkspaceService workspaceService;
+    /** 测试执行服务。 */
+    private final TestExecutionService testExecutionService;
+    /** Git 服务。 */
+    private final GitService gitService;
 
     /**
      * 注入编排所需的 Mapper 和负责人运行时。
@@ -83,6 +93,9 @@ public class OrchestrationService {
      * @param roleRuntime              需求和产品角色运行时
      * @param progressEventService     进度事件服务
      * @param memoryEntryMapper        正式记忆表访问
+     * @param workspaceService         工作区服务
+     * @param testExecutionService     测试执行服务
+     * @param gitService               Git 服务
      */
     public OrchestrationService(
             DevelopmentRequestMapper developmentRequestMapper,
@@ -96,7 +109,10 @@ public class OrchestrationService {
             LeadRuntime leadRuntime,
             RoleRuntime roleRuntime,
             ProgressEventService progressEventService,
-            MemoryEntryMapper memoryEntryMapper
+            MemoryEntryMapper memoryEntryMapper,
+            WorkspaceService workspaceService,
+            TestExecutionService testExecutionService,
+            GitService gitService
     ) {
         // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
@@ -122,6 +138,12 @@ public class OrchestrationService {
         this.progressEventService = progressEventService;
         // 保存正式记忆表访问。
         this.memoryEntryMapper = memoryEntryMapper;
+        // 保存工作区服务。
+        this.workspaceService = workspaceService;
+        // 保存测试执行服务。
+        this.testExecutionService = testExecutionService;
+        // 保存 Git 服务。
+        this.gitService = gitService;
     }
 
     /**
@@ -218,12 +240,52 @@ public class OrchestrationService {
                 if (afterRoles != null && !TERMINAL_STATUSES.contains(afterRoles.getStatus())
                         && decision.confirmWhenNeeded()) {
                     waitForConfirmation(afterRoles, run, decision);
+                } else if (afterRoles != null && !TERMINAL_STATUSES.contains(afterRoles.getStatus())
+                        && decision.needsCodeChange()) {
+                    // 需要改代码时创建独立工作分支，主工作区保持不动。
+                    createWorkBranch(afterRoles, repository);
+                    // 重新读出请求，确保工作区路径已经写回。
+                    DevelopmentRequestPO withWorkspace = developmentRequestMapper.selectById(requestId);
+                    if (withWorkspace != null && !TERMINAL_STATUSES.contains(withWorkspace.getStatus())) {
+                        // 被分派的后端和前端只在工作区改代码。
+                        executeAssignedCodeRoles(withWorkspace, repository);
+                        // 改完代码后执行测试；失败则不得提交。
+                        runTestsAndGateCommit(withWorkspace, repository);
+                    }
                 }
             }
         } catch (Exception ex) {
             // 规划失败时把请求标为失败并释放锁，避免一直占着。
             failRequest(requestId, run, ex.getMessage());
         }
+    }
+
+    /**
+     * 为改代码请求创建独立工作分支，并把分支信息写回请求。
+     *
+     * @param request    研发请求
+     * @param repository 目标仓库
+     */
+    private void createWorkBranch(DevelopmentRequestPO request, RepositoryBindingPO repository) {
+        // 已经有工作分支时不再重复创建。
+        if (request.getWorkBranch() != null && !request.getWorkBranch().isBlank()) {
+            return;
+        }
+        // 从默认分支拉出独立 worktree，主工作区保持不动。
+        WorkspaceSnapshotPO snapshot = workspaceService.create(request, repository);
+        // 把工作分支和路径写回请求，方便详情接口返回。
+        request.setWorkBranch(snapshot.getWorkBranch());
+        request.setWorktreePath(snapshot.getWorktreePath());
+        request.setBaseCommit(snapshot.getBaseCommit());
+        request.setHeadCommit(snapshot.getHeadCommit());
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        // 记下工作分支已创建。
+        progressEventService.append(
+                request.getId(),
+                ProgressEventService.STATUS_CHANGED,
+                "已创建工作分支 " + snapshot.getWorkBranch()
+        );
     }
 
     /**
@@ -261,6 +323,24 @@ public class OrchestrationService {
                 Wrappers.lambdaQuery(CollaborationRunPO.class)
                         .eq(CollaborationRunPO::getRequestId, requestId)
                         .eq(CollaborationRunPO::getRole, "LEAD")
+        );
+        // 下一次从已有次数加一。
+        return count.intValue() + 1;
+    }
+
+    /**
+     * 计算某个角色下一次执行序号。
+     *
+     * @param requestId 研发请求 ID
+     * @param role      角色
+     * @return 下一次执行序号
+     */
+    private int nextRoleAttempt(UUID requestId, String role) {
+        // 查出该请求该角色已有的执行次数。
+        Long count = collaborationRunMapper.selectCount(
+                Wrappers.lambdaQuery(CollaborationRunPO.class)
+                        .eq(CollaborationRunPO::getRequestId, requestId)
+                        .eq(CollaborationRunPO::getRole, role)
         );
         // 下一次从已有次数加一。
         return count.intValue() + 1;
@@ -461,6 +541,181 @@ public class OrchestrationService {
     }
 
     /**
+     * 执行测试并守住“失败不得提交”。
+     *
+     * @param request    研发请求
+     * @param repository 目标仓库
+     */
+    private void runTestsAndGateCommit(DevelopmentRequestPO request, RepositoryBindingPO repository) {
+        // 重新读出请求，避免使用过期状态。
+        DevelopmentRequestPO latest = developmentRequestMapper.selectById(request.getId());
+        // 请求已结束时不再跑测试。
+        if (latest == null || TERMINAL_STATUSES.contains(latest.getStatus())) {
+            return;
+        }
+        // 只取当前有效计划下的任务。
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, latest.getId())
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        if (plan != null) {
+            // 被分派的测试角色先写出测试报告。
+            List<PlannedTaskPO> tasks = plannedTaskMapper.selectList(
+                    Wrappers.lambdaQuery(PlannedTaskPO.class)
+                            .eq(PlannedTaskPO::getPlanId, plan.getId())
+                            .orderByAsc(PlannedTaskPO::getSortNo)
+            );
+            for (PlannedTaskPO task : tasks) {
+                // 只执行测试角色。
+                if ("TEST".equals(task.getRole())) {
+                    executeRoleTask(latest, repository, task);
+                }
+            }
+        }
+        // 在请求工作区执行测试。
+        boolean passed = testExecutionService.run(latest);
+        if (!passed) {
+            // 测试失败时进入返工，并且不提交工作分支。
+            latest.setStatus("REWORKING");
+            latest.setUpdatedAt(OffsetDateTime.now());
+            developmentRequestMapper.updateById(latest);
+            progressEventService.append(latest.getId(), ProgressEventService.STATUS_CHANGED, "REWORKING");
+            progressEventService.append(latest.getId(), "FAILED", "测试未通过，不能提交");
+            // 只返工当前计划里受影响的改代码角色和测试角色。
+            executeAssignedCodeRoles(latest, repository);
+            latest = developmentRequestMapper.selectById(latest.getId());
+            // 返工期间如果请求已结束，就停止后续测试。
+            if (latest == null || TERMINAL_STATUSES.contains(latest.getStatus())) {
+                return;
+            }
+            // 返工后再次执行测试角色。
+            if (plan != null) {
+                List<PlannedTaskPO> tasks = plannedTaskMapper.selectList(
+                        Wrappers.lambdaQuery(PlannedTaskPO.class)
+                                .eq(PlannedTaskPO::getPlanId, plan.getId())
+                                .orderByAsc(PlannedTaskPO::getSortNo)
+                );
+                for (PlannedTaskPO task : tasks) {
+                    // 返工时仍然只重跑被分派的测试角色。
+                    if ("TEST".equals(task.getRole())) {
+                        executeRoleTask(latest, repository, task);
+                    }
+                }
+            }
+            passed = testExecutionService.run(latest);
+            if (!passed) {
+                // 再次失败时继续停在返工，仍然不能提交。
+                latest.setStatus("REWORKING");
+                latest.setUpdatedAt(OffsetDateTime.now());
+                developmentRequestMapper.updateById(latest);
+                return;
+            }
+        }
+        // 测试通过后只提交到工作分支，不合并主分支。
+        String headCommit = gitService.commit(latest.getWorktreePath(), "完成研发请求：" + latest.getTitle());
+        latest.setHeadCommit(headCommit);
+        latest.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(latest);
+        // 提交后写出 diff 和中文变更说明，供工程师审查。
+        String diff = gitService.diff(latest.getWorktreePath(), latest.getBaseCommit());
+        saveArtifact(latest, null, "DIFF", "CONFIRMED", "代码改动", diff);
+        saveArtifact(
+                latest,
+                null,
+                "CHANGE_SUMMARY",
+                "CONFIRMED",
+                "变更说明",
+                "变更说明：已在工作分支提交后端改动，测试通过。主分支未合并。"
+        );
+        // 变更说明写出后结束请求，主分支保持不动。
+        latest.setStatus("COMPLETED");
+        latest.setFinishedAt(OffsetDateTime.now());
+        latest.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(latest);
+        progressEventService.append(latest.getId(), ProgressEventService.STATUS_CHANGED, "COMPLETED");
+        releaseLock(latest.getId());
+    }
+
+    /**
+     * 产品方案确认后，如果计划需要改代码，就继续创建工作分支并执行实现。
+     *
+     * @param requestId 研发请求 ID
+     */
+    @Async
+    @Transactional
+    public void continueAfterConfirm(UUID requestId) {
+        // 重新读出请求，避免使用确认时的过期状态。
+        DevelopmentRequestPO request = developmentRequestMapper.selectById(requestId);
+        // 请求不存在或已结束时不再继续。
+        if (request == null || TERMINAL_STATUSES.contains(request.getStatus())) {
+            return;
+        }
+        // 读取目标仓库和当前有效计划。
+        RepositoryBindingPO repository = repositoryBindingMapper.selectById(request.getRepositoryId());
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, requestId)
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        // 计划不改代码时，确认后即可结束。
+        if (plan == null || !Boolean.TRUE.equals(plan.getNeedsCodeChange())) {
+            request.setStatus("COMPLETED");
+            request.setFinishedAt(OffsetDateTime.now());
+            request.setUpdatedAt(OffsetDateTime.now());
+            developmentRequestMapper.updateById(request);
+            releaseLock(requestId);
+            return;
+        }
+        // 确认通过后才创建工作分支并改代码。
+        createWorkBranch(request, repository);
+        DevelopmentRequestPO withWorkspace = developmentRequestMapper.selectById(requestId);
+        // 工作区就绪后执行被分派的实现和测试。
+        if (withWorkspace != null && !TERMINAL_STATUSES.contains(withWorkspace.getStatus())) {
+            executeAssignedCodeRoles(withWorkspace, repository);
+            runTestsAndGateCommit(withWorkspace, repository);
+        }
+    }
+
+    /**
+     * 按当前计划执行被分派的后端和前端角色。
+     *
+     * @param request    研发请求
+     * @param repository 目标仓库
+     */
+    private void executeAssignedCodeRoles(DevelopmentRequestPO request, RepositoryBindingPO repository) {
+        // 改代码阶段进入执行中。
+        request.setStatus("EXECUTING");
+        request.setUpdatedAt(OffsetDateTime.now());
+        developmentRequestMapper.updateById(request);
+        progressEventService.append(request.getId(), ProgressEventService.STATUS_CHANGED, "EXECUTING");
+        // 只取当前有效计划下的任务。
+        LeadPlanPO plan = leadPlanMapper.selectOne(
+                Wrappers.lambdaQuery(LeadPlanPO.class)
+                        .eq(LeadPlanPO::getRequestId, request.getId())
+                        .eq(LeadPlanPO::getStatus, "ACTIVE")
+        );
+        // 没有有效计划时不执行改代码角色。
+        if (plan == null) {
+            return;
+        }
+        // 按排序依次执行，未分派角色不会出现在任务里。
+        List<PlannedTaskPO> tasks = plannedTaskMapper.selectList(
+                Wrappers.lambdaQuery(PlannedTaskPO.class)
+                        .eq(PlannedTaskPO::getPlanId, plan.getId())
+                        .orderByAsc(PlannedTaskPO::getSortNo)
+        );
+        for (PlannedTaskPO task : tasks) {
+            // 本阶段只执行后端和前端角色。
+            if (!"BACKEND".equals(task.getRole()) && !"FRONTEND".equals(task.getRole())) {
+                continue;
+            }
+            // 在工作区执行这条改代码任务。
+            executeRoleTask(request, repository, task);
+        }
+    }
+
+    /**
      * 按当前计划执行被分派的需求和产品角色。
      *
      * @param request    研发请求
@@ -560,10 +815,11 @@ public class OrchestrationService {
         run.setRequestId(request.getId());
         run.setTaskId(task.getId());
         run.setRole(task.getRole());
-        run.setAttemptNo(1);
+        int attemptNo = nextRoleAttempt(request.getId(), task.getRole());
+        run.setAttemptNo(attemptNo);
         run.setStatus("RUNNING");
         run.setAgentUserId(request.getEngineerId().toString());
-        run.setAgentSessionId(request.getId() + ":" + task.getRole() + ":1");
+        run.setAgentSessionId(request.getId() + ":" + task.getRole() + ":" + attemptNo);
         run.setInputSummary(task.getTitle());
         run.setStartedAt(OffsetDateTime.now());
         collaborationRunMapper.insert(run);
@@ -667,13 +923,16 @@ public class OrchestrationService {
             String title,
             String contentMd
     ) {
-        // 同一类型从第 1 版开始；本切片每种产物只写一版。
+        // 同一类型按已有版本递增，返工时可以再写一版。
+        ArtifactPO latest = latestArtifact(request.getId(), artifactType);
+        int versionNo = latest == null ? 1 : latest.getVersionNo() + 1;
         ArtifactPO artifact = new ArtifactPO();
         artifact.setId(UUID.randomUUID());
         artifact.setRequestId(request.getId());
-        artifact.setRunId(run.getId());
+        // 变更说明这类系统产物可以没有角色执行记录。
+        artifact.setRunId(run == null ? null : run.getId());
         artifact.setArtifactType(artifactType);
-        artifact.setVersionNo(1);
+        artifact.setVersionNo(versionNo);
         artifact.setStatus(status);
         artifact.setTitle(title);
         artifact.setContentMd(contentMd);

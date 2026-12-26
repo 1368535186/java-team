@@ -4,4 +4,6 @@ target/
 .DS_Store
 .env
 .agentscope/
+.worktrees/
+samples/item-list/target/
 .mvn/wrapper/maven-wrapper.jar

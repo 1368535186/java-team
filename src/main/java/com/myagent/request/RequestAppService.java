@@ -10,6 +10,7 @@ import com.myagent.confirmation.mapper.ConfirmationGateMapper;
 import com.myagent.confirmation.po.ConfirmationGatePO;
 import com.myagent.audit.AuditService;
 import com.myagent.audit.po.AuditLogPO;
+import com.myagent.git.GitService;
 import com.myagent.orchestration.OrchestrationService;
 import com.myagent.plan.PlanController;
 import com.myagent.plan.mapper.LeadPlanMapper;
@@ -70,6 +71,8 @@ public class RequestAppService {
     private final MemoryEntryMapper memoryEntryMapper;
     /** 提交后的负责人规划。 */
     private final OrchestrationService orchestrationService;
+    /** Git 服务，用来读取当前 diff。 */
+    private final GitService gitService;
 
     /**
      * 注入研发请求、全局锁、仓库绑定 Mapper、审计、产物和编排服务。
@@ -84,6 +87,7 @@ public class RequestAppService {
      * @param confirmationGateMapper    确认门表访问
      * @param memoryEntryMapper         正式记忆表访问
      * @param orchestrationService      负责人规划编排
+     * @param gitService                Git 服务
      */
     public RequestAppService(
             DevelopmentRequestMapper developmentRequestMapper,
@@ -95,7 +99,8 @@ public class RequestAppService {
             PlannedTaskMapper plannedTaskMapper,
             ConfirmationGateMapper confirmationGateMapper,
             MemoryEntryMapper memoryEntryMapper,
-            OrchestrationService orchestrationService
+            OrchestrationService orchestrationService,
+            GitService gitService
     ) {
         // 保存研发请求表访问。
         this.developmentRequestMapper = developmentRequestMapper;
@@ -117,6 +122,8 @@ public class RequestAppService {
         this.memoryEntryMapper = memoryEntryMapper;
         // 保存编排服务，提交成功后交给负责人规划。
         this.orchestrationService = orchestrationService;
+        // 保存 Git 服务，详情和 diff 查询会用到。
+        this.gitService = gitService;
     }
 
     /**
@@ -283,6 +290,25 @@ public class RequestAppService {
                 plan.getStatus(),
                 tasks
         );
+    }
+
+    /**
+     * 返回当前请求工作区相对起点的 diff。
+     *
+     * @param requestId 研发请求 ID
+     * @return 当前 diff
+     */
+    public RequestController.DiffResponse diff(UUID requestId) {
+        // 先确认请求存在且属于当前工程师。
+        DevelopmentRequestPO request = requireOwnedRequest(requestId);
+        // 还没有工作区时按尚未就绪处理。
+        if (request.getWorktreePath() == null || request.getWorktreePath().isBlank()
+                || request.getBaseCommit() == null || request.getBaseCommit().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "当前请求还没有可查看的代码改动");
+        }
+        // 读取工作区相对起点提交的 diff。
+        String diff = gitService.diff(request.getWorktreePath(), request.getBaseCommit());
+        return new RequestController.DiffResponse(diff);
     }
 
     /**
@@ -502,6 +528,14 @@ public class RequestAppService {
         );
         // 只有确认后的产物才能进入正式记忆。
         rememberConfirmedArtifact(request, artifact);
+        // 事务提交后再继续实现，避免读到未提交的确认结果。
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 确认通过后继续改代码或结束请求。
+                orchestrationService.continueAfterConfirm(requestId);
+            }
+        });
         // 返回确认后的请求。
         return toResponse(request);
     }

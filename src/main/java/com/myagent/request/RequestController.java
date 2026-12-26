@@ -72,6 +72,18 @@ public class RequestController {
     }
 
     /**
+     * 返回当前请求工作区相对起点的 diff。
+     *
+     * @param id 研发请求 ID
+     * @return 当前 diff
+     */
+    @GetMapping("/{id}/diff")
+    public DiffResponse diff(@PathVariable UUID id) {
+        // diff 查询交给应用服务，并校验请求归属。
+        return requestAppService.diff(id);
+    }
+
+    /**
      * 取消尚未结束的研发请求。取消后可以再提交下一条。
      *
      * @param id 研发请求 ID
@@ -208,5 +220,13 @@ public class RequestController {
             String workBranch,
             String directAnswer
     ) {
+    }
+
+    /**
+     * 当前代码改动。
+     *
+     * @param diff unified diff 正文
+     */
+    public record DiffResponse(String diff) {
     }
 }

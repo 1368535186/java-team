@@ -112,15 +112,14 @@ class RequestApiTest {
         String token = login();
         String requestId = submit(token);
 
-        // 查询详情。
-        waitUntilPlanning(token, requestId);
+        // 查询详情。改代码请求完成后不再开放取消。
+        waitUntilCompleted(token, requestId);
         mockMvc.perform(get("/api/v1/requests/" + requestId)
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(requestId))
-                .andExpect(jsonPath("$.status").value("PLANNING"))
-                // 未结束请求当前只开放取消。
-                .andExpect(jsonPath("$.availableActions[0]").value("CANCEL"));
+                .andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andExpect(jsonPath("$.availableActions").isEmpty());
     }
 
     /**
@@ -128,9 +127,9 @@ class RequestApiTest {
      */
     @Test
     void engineerCanCancelUnfinishedRequest() throws Exception {
-        // 先登录并提交一条请求。
+        // 先登录并提交一条会停在等待确认的请求，避免实现太快结束。
         String token = login();
-        String requestId = submit(token);
+        String requestId = submitWaitingConfirm(token);
 
         // 取消后状态变为 CANCELLED。
         mockMvc.perform(post("/api/v1/requests/" + requestId + "/cancel")
@@ -144,9 +143,9 @@ class RequestApiTest {
      */
     @Test
     void secondUnfinishedRequestIsRejected() throws Exception {
-        // 先提交第一条，占用全局锁。
+        // 先提交一条会停在等待确认的请求，占用全局锁。
         String token = login();
-        submit(token);
+        submitWaitingConfirm(token);
 
         // 第二条应被拒绝，不排队。
         mockMvc.perform(post("/api/v1/requests")
@@ -185,9 +184,9 @@ class RequestApiTest {
      */
     @Test
     void cancelledRequestWritesAuditLog() throws Exception {
-        // 先登录并提交一条请求。
+        // 先登录并提交一条会停在等待确认的请求。
         String token = login();
-        String requestId = submit(token);
+        String requestId = submitWaitingConfirm(token);
 
         // 取消该请求。
         mockMvc.perform(post("/api/v1/requests/" + requestId + "/cancel")
@@ -208,9 +207,9 @@ class RequestApiTest {
      */
     @Test
     void cancelledRequestAllowsSubmittingAnother() throws Exception {
-        // 先提交并取消第一条。
+        // 先提交并取消一条会停在等待确认的请求。
         String token = login();
-        String requestId = submit(token);
+        String requestId = submitWaitingConfirm(token);
 
         mockMvc.perform(post("/api/v1/requests/" + requestId + "/cancel")
                         .header("Authorization", "Bearer " + token))
@@ -246,15 +245,36 @@ class RequestApiTest {
                     .andExpect(status().isOk())
                     .andReturn();
             String current = objectMapper.readTree(result.getResponse().getContentAsString()).get("status").asText();
-            // 进入规划或仍未结束即可继续后续断言。
-            if ("PLANNING".equals(current) || "SUBMITTED".equals(current)) {
-                if ("PLANNING".equals(current)) {
-                    return;
-                }
+            // 离开 SUBMITTED 即说明负责人已经接手。
+            if (!"SUBMITTED".equals(current)) {
+                return;
             }
             Thread.sleep(200);
         }
         throw new AssertionError("请求未进入负责人规划");
+    }
+
+    /**
+     * 等待请求完成。
+     *
+     * @param token     登录令牌
+     * @param requestId 研发请求 ID
+     */
+    private void waitUntilCompleted(String token, String requestId) throws Exception {
+        // 异步实现最多等 15 秒。
+        for (int i = 0; i < 75; i++) {
+            MvcResult result = mockMvc.perform(get("/api/v1/requests/" + requestId)
+                            .header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            String current = objectMapper.readTree(result.getResponse().getContentAsString()).get("status").asText();
+            // 进入完成态时停止轮询。
+            if ("COMPLETED".equals(current)) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("请求未在时限内完成");
     }
 
     /**
@@ -278,6 +298,30 @@ class RequestApiTest {
                 .andExpect(status().isCreated())
                 .andReturn();
         // 从响应中取出请求 ID，供后续详情和取消使用。
+        return objectMapper.readTree(result.getResponse().getContentAsString()).get("id").asText();
+    }
+
+    /**
+     * 提交一条会停在等待确认的请求，返回请求 ID。
+     *
+     * @param token 登录令牌
+     * @return 新建请求 ID
+     */
+    private String submitWaitingConfirm(String token) throws Exception {
+        // 调用提交接口并确认创建成功。
+        MvcResult result = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "repositoryId":"%s",
+                                  "title":"给列表加筛选",
+                                  "rawRequest":"请确认方案：给示例事项列表增加按状态筛选"
+                                }
+                                """.formatted(SAMPLE_REPOSITORY_ID)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        // 从响应中取出请求 ID。
         return objectMapper.readTree(result.getResponse().getContentAsString()).get("id").asText();
     }
 
